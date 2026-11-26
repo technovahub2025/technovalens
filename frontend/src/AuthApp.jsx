@@ -1,6 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
-import {Sparkles,LogOut} from 'lucide-react';
+import {LogOut} from 'lucide-react';
 import App from './App.jsx';
+import BrandLogo from './BrandLogo.jsx';
 import {api,setCsrfToken} from './api.js';
 import './auth.css';
 import PasswordInput from './PasswordInput.jsx';
@@ -66,7 +67,7 @@ export default function AuthApp(){
   if(user&&!manage)return <>{error&&<div className="auth-session-notice" role="alert">{error}</div>}<App key={user.id} authUser={user} onLogout={logout} onManageRecovery={()=>{setError('');setAccount({...emptyAccount,username:user.username});setManage(true);}}/></>;
   return <main className="auth-page">
     <section className="auth-form-side" aria-label={manage?'Account Security':mode==='signup'?'Sign Up':'Login'}><div className="auth-card">
-      <div className="auth-brand"><Sparkles aria-hidden="true"/> TECHNOVALENS</div>
+      <BrandLogo className="auth-brand" />
       {manage?<>
         <span className="auth-eyebrow">SETTINGS</span><h2>Account Security</h2><p>Change your username or password. Your current password is required. Saving changes logs out all sessions and keeps your documents with your account.</p>
         {error&&<div className="auth-error" role="alert">{error}</div>}

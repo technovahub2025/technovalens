@@ -12,6 +12,8 @@ import {
   Tooltip, XAxis, YAxis
 } from "recharts";
 import AnalyticsReports from "./AnalyticsReports.jsx";
+import BrandLogo from "./BrandLogo.jsx";
+import brandEye from "./assets/technovalens-eye.png";
 import { loadConversation, initialPage } from './conversation-client.js';
 import { validateFileMetadata, validateUpload, fileDimensions } from "./api-contracts.js";
 import {useDashboard,useLocalGreeting} from './useDashboard.jsx';
@@ -950,16 +952,8 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       <aside className="sidebar">
 
         <div className="brand">
-          <div className="brand-mark">
-            <Sparkles size={21} />
-          </div>
-
-          <div>
-            <b>
-              TECHNOVA<span>LENS</span>
-            </b>
-            <small>EXCEL INTELLIGENCE</small>
-          </div>
+          <BrandLogo className="sidebar-logo" />
+          <img className="sidebar-eye" src={brandEye} width={64} height={64} alt="" />
         </div>
 
         <div className="workspace-label">
@@ -1043,6 +1037,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       <main className="main">
 
         <header className="topbar">
+          <BrandLogo className="topbar-logo" />
           <div className="crumb">
             Workspace <span>/</span> <b>{active}</b>
           </div>
