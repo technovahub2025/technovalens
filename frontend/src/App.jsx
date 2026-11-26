@@ -7,6 +7,7 @@ import {
   MessageSquareText, LogOut, Send, Settings,
   Sparkles, Trash2, TrendingUp, Users, X
 } from "lucide-react";
+import technovalensLogo from "./assets/technovalens-logo.webp";
 import {
   Area, AreaChart, CartesianGrid, ResponsiveContainer,
   Tooltip, XAxis, YAxis
@@ -950,16 +951,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       <aside className="sidebar">
 
         <div className="brand">
-          <div className="brand-mark">
-            <Sparkles size={21} />
-          </div>
-
-          <div>
-            <b>
-              TECHNOVA<span>LENS</span>
-            </b>
-            <small>EXCEL INTELLIGENCE</small>
-          </div>
+          <img className="brand-logo" src={technovalensLogo} alt="TECHNOVALENS — See Beyond Data" />
         </div>
 
         <div className="workspace-label">
