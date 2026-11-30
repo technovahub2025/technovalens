@@ -38,7 +38,7 @@ export const workspaceIdentity = createWorkspaceIdentity();
 
 export function workspaceFailureMessage(error) {
   if (['WORKSPACE_CHANGED', 'WORKSPACE_UNAVAILABLE', 'WORKSPACE_API_CONFIG'].includes(error?.code)) return error.message;
-  if ((error?.apiStatus || error?.response?.status) === 401) {
+  if (error?.code==='AUTH_REQUIRED'||error?.apiCode==='AUTH_REQUIRED'||error?.data?.code==='AUTH_REQUIRED'||error?.response?.data?.code==='AUTH_REQUIRED') {
     return 'Your sign-in session has ended. Sign in again to continue.';
   }
   return '';

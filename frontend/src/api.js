@@ -36,7 +36,7 @@ export function createWorkspaceApi({ baseURL, identity, getCsrfToken=()=>csrfTok
     if(identity)headers.set('X-Workspace-Token',identity.getToken());
     if(!['GET','HEAD','OPTIONS'].includes((init.method||'GET').toUpperCase())){const token=getCsrfToken();if(token)headers.set('X-CSRF-Token',token);else if(!identity)throw Object.assign(new Error('Your sign-in session is not ready. Refresh the page.'),{code:'AUTH_CSRF_MISSING'});}
     const response=await fetchImpl(url, { ...init, headers, credentials:'include' });
-    if(response.status===401&&!identity)globalThis.dispatchEvent?.(new Event('technovalens-auth-required'));
+    if(response.status===401&&!identity){const body=await response.clone().json().catch(()=>null);if(body?.code==='AUTH_REQUIRED')globalThis.dispatchEvent?.(new Event('technovalens-auth-required'));}
     return response;
   }
   return { client, workspaceFetch };

@@ -1,4 +1,6 @@
 import crypto from "crypto";
+import {classifyColumns} from './column-semantics.js';
+import {normalizeCalendarDate} from './date-normalization.js';
 
 export function normalizeQuestion(question) {
   return String(question || "").trim().replace(/\s+/g, " ").toLocaleLowerCase();
@@ -36,10 +38,8 @@ export function parseNumeric(value) {
 
 export const isBlank = value => value === null || value === undefined || (typeof value === "string" && !value.trim());
 const dateLike = value => {
-  if (value instanceof Date) return !Number.isNaN(value.valueOf());
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:[T ].*)?$/.test(value)) return false;
-  const prefix = value.slice(0, 10), date = Date.parse(`${prefix}T00:00:00.000Z`);
-  return Number.isFinite(date) && new Date(date).toISOString().slice(0, 10) === prefix && Number.isFinite(Date.parse(value));
+  if(typeof value==='number')return false;
+  return normalizeCalendarDate(value)!==null;
 };
 const groupValue = value => isBlank(value) ? "(blank)" : String(value);
 
@@ -79,7 +79,10 @@ export function analyzeDataset(sheet, options = {}) {
     return [column, { type, unique }];
   }));
   // Detect types from the full sheet, so filtering does not change chart columns.
-  const schema = sheet.analytics?.columnStats ? Object.fromEntries(columns.map(column=>[column,{type:sheet.analytics.columnStats[column].type,unique:sheet.analytics.columnStats[column].unique}])) : profile(sheet.rows);
+  const semantic=classifyColumns({...sheet,columns,rows:sheet.rows});
+  const inferred=profile(sheet.rows);
+  const typeFor=(column,base)=>semantic[column].role==='category'?'category':semantic[column].role==='date'?'date':semantic[column].role==='name'||semantic[column].role==='free-text'?'text':base;
+  const schema = sheet.analytics?.columnStats ? Object.fromEntries(columns.map(column=>[column,{...sheet.analytics.columnStats[column],...semantic[column],type:typeFor(column,sheet.analytics.columnStats[column].type),unique:sheet.analytics.columnStats[column].unique}])) : Object.fromEntries(columns.map(column=>[column,{...inferred[column],...semantic[column],type:typeFor(column,inferred[column].type)}]));
   const columnStats = Object.fromEntries(columns.map(column => {
     let missing = 0, numericCount = 0, sum = 0, min = Infinity, max = -Infinity, invalid = 0;
     const unique = new Set(); const type = schema[column].type;
@@ -89,7 +92,7 @@ export function analyzeDataset(sheet, options = {}) {
       unique.add(String(value));
       const n = parseNumeric(value);
       if (type === 'numeric' && n !== null) { numericCount++; sum += n; min = Math.min(min, n); max = Math.max(max, n); }
-      else if ((type === 'numeric' && n === null) || (type === 'date' && !dateLike(value))) invalid++;
+      else if ((type === 'numeric' && n === null) || (type === 'date' && !normalizeCalendarDate(value))) invalid++;
     }
     return [column, { type, count: rows.length, missing, unique: unique.size, invalid, numericCount, sum: numericCount ? sum : null, average: numericCount ? sum / numericCount : null, min: numericCount ? min : null, max: numericCount ? max : null }];
   }));
@@ -106,16 +109,17 @@ export function analyzeDataset(sheet, options = {}) {
   const pie = grouped.slice(0, 6);
   const other = grouped.slice(6).reduce((sum, item) => sum + item.count, 0);
   if (other) pie.push({ name: 'Other groups (combined)', count: other });
-  const metric = numeric.find(c => !/(^id$|[ _]id$|code|postal|zip|year)/i.test(c)) || numeric[0];
+  const metric = numeric.find(c => semantic[c]?.eligibleAggregate) || null;
   const periodColumn = dates[0];
   const trend = periodColumn && metric ? [...rows.reduce((map, row) => {
     const n = parseNumeric(row[metric]);
-    if (dateLike(row[periodColumn]) && n !== null) { const period = new Date(row[periodColumn]).toISOString().slice(0, 7); map.set(period, (map.get(period) || 0) + n); }
+    const normalizedDate=normalizeCalendarDate(row[periodColumn]);
+    if (normalizedDate && n !== null) { const period = normalizedDate.slice(0, 7); map.set(period, (map.get(period) || 0) + n); }
     return map;
   }, new Map())].sort(([a], [b]) => a.localeCompare(b)).slice(-24).map(([period, value]) => ({ period, value })) : [];
   const missingValues = Object.values(columnStats).reduce((sum, s) => sum + s.missing, 0);
   const findings = [`${rows.length} records match the selected worksheet and filters.`, `${missingValues} missing cells; ${duplicateRows} duplicate rows beyond their first occurrence.`];
-  const kpis = numeric.filter(c => !/(^id$|[ _]id$|code|postal|zip|year)/i.test(c)).slice(0, 3).map(column => ({ column, label: `Average ${column}`, value: columnStats[column].average, hint: `${columnStats[column].numericCount} numeric values` }));
+  const kpis = numeric.filter(c => semantic[c]?.eligibleAggregate).slice(0, 3).map(column => ({ column, label: `Average ${column}`, value: columnStats[column].average, hint: `${columnStats[column].numericCount} numeric values` }));
   for (const { column } of kpis) { const s = columnStats[column]; if (s.numericCount) findings.push(`${column}: average ${s.average.toLocaleString('en', { maximumFractionDigits: 4 })}; range ${s.min} to ${s.max} (${s.numericCount} numeric values).`); }
   if (grouped[0]) findings.push(`${grouped[0].name} is the largest ${groupColumn} group: ${grouped[0].count} records (${rows.length ? (grouped[0].count / rows.length * 100).toFixed(1) : 0}%).`);
   const warnings = [];
@@ -124,7 +128,7 @@ export function analyzeDataset(sheet, options = {}) {
   const invalidValues = Object.values(columnStats).reduce((n, s) => n + s.invalid, 0);
   if (invalidValues) warnings.push(`${invalidValues} values do not match their inferred numeric/date column type and are excluded from those calculations.`);
   warnings.push('Types inferred from nonblank values (80% threshold). Dates use ISO YYYY-MM-DD. Numeric text retains its displayed units; percentages are percentage points. Blank physical Excel rows are excluded.');
-  return { sheetName: sheet.name, rowCount: rows.length, totalRowCount: sheet.rows.length, columnCount: columns.length, duplicateRows, missingValues, invalidValues, completeness: rows.length * columns.length ? (1 - missingValues / (rows.length * columns.length)) * 100 : null, columnStats, columns, types: { numeric, category, date: dates, text: columns.filter(c => schema[c].type === 'text') }, categories, kpis, findings, warnings,
+  return { sheetName: sheet.name, rowCount: rows.length, totalRowCount: sheet.rows.length, columnCount: columns.length, duplicateRows, missingValues, invalidValues, completeness: rows.length * columns.length ? (1 - missingValues / (rows.length * columns.length)) * 100 : null, columnStats, columns, roles:Object.fromEntries(columns.map(c=>[c,semantic[c].role])), types: { numeric, category, date: dates, text: columns.filter(c => schema[c].type === 'text') }, categories, kpis, findings, warnings,
     charts: { bar: { title: groupColumn ? `Records by ${groupColumn}` : 'Records by category', data: barData, omittedGroups: Math.max(0, grouped.length - 12) }, pie, trend: { title: periodColumn && metric ? `${metric} by month` : 'Monthly trend', data: trend, valueColumn: metric || null, dateColumn: periodColumn || null } }, filteredRows: rows };
 }
 
@@ -295,7 +299,10 @@ export function buildCompactSheetContext(sheets, question, maxRows = 30, maxChar
   const chosen = requestedSheet ? [requestedSheet] : sheets;
   const result = chosen.map(sheet => {
     const stored = sheet.analytics || summarizeSheet(sheet);
-    const stats = {sheetName:stored.sheetName,rowCount:stored.rowCount,columnCount:stored.columnCount,duplicateRows:stored.duplicateRows,missingValues:stored.missingValues,columnStats:stored.columnStats,warnings:stored.warnings};
+    const semanticRows=sheet.rows||sheet.preview||[],semanticColumns=sheet.columns||Object.keys(semanticRows[0]||{});
+    const semantic=stored.roles?Object.fromEntries(Object.entries(stored.roles).map(([column,role])=>[column,{role,eligibleAggregate:['financial-metric','quantity','percentage','numeric'].includes(role)}])):classifyColumns({...sheet,columns:semanticColumns,rows:semanticRows});
+    const safeColumnStats=Object.fromEntries(Object.entries(stored.columnStats||{}).filter(([column])=>semantic[column]?.eligibleAggregate));
+    const stats = {sheetName:stored.sheetName,rowCount:stored.rowCount,columnCount:stored.columnCount,duplicateRows:stored.duplicateRows,missingValues:stored.missingValues,columnStats:safeColumnStats,roles:Object.fromEntries(Object.entries(semantic).map(([column,value])=>[column,value.role])),warnings:stored.warnings};
     const terms = q.match(/[\p{L}\p{N}]{3,}/gu) || [];
     const rankedRows = (sheet.preview || sheet.rows).map((row, index) => ({ row, index, score: terms.reduce((score, term) => score + (JSON.stringify(row).toLocaleLowerCase().includes(term) ? 1 : 0), 0) }))
       .sort((a, b) => b.score - a.score || a.index - b.index).slice(0, maxRows).sort((a, b) => a.index - b.index).map(item => item.row);

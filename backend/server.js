@@ -1,4 +1,4 @@
-import {getHttpStatus,getProviderErrorDetails,classifyGeminiQuota,isDailyGeminiQuotaError,userFacingGeminiError} from './gemini-errors.js';
+import {getHttpStatus,getProviderErrorDetails,classifyGeminiQuota,isDailyGeminiQuotaError,userFacingGeminiError,geminiFailurePayload} from './gemini-errors.js';
 import express from "express";
 import cors from "cors";
 import multer from "multer";
@@ -812,7 +812,7 @@ app.get('/api/analytics/:id', async (req, res,next) => {
   try{
   const request = getSheetRequest(req, res,{loadRows:false}); if (!request) return;
   const { doc, sheet } = request;
-  const cached = !req.query.search && !req.query.categoryValue && doc.analytics?.find(s => s.sheetName === sheet.name);
+   const cached = !req.query.search && !req.query.categoryValue && doc.analytics?.find(s => s.sheetName === sheet.name&&s.roles&&Object.keys(s.roles).length===sheet.columns.length);
   const { filteredRows, ...summary } = cached || (doc.storageVersion===2?await sheetTask(req,res,request,'analysis'):reportStats({...sheet,rows:sheet.rows}, req.query));
   res.json({ fileId: doc.fileId, fileName: doc.name, uploadedAt: doc.uploadedAt, generatedAt: new Date().toISOString(), sheetCount: doc.sheets.length, sheetNames: doc.sheets.map(s => s.name), ...summary });
   }catch(error){next(error);}
@@ -1071,10 +1071,10 @@ function formatStructuredSpreadsheetAnswer(text) {
   } catch { return text; }
 }
 
-async function analyzeDocument(doc, question, onProgress = () => {}, abortSignal, selectedSheet = null) {
+async function analyzeDocument(doc, question, onProgress = () => {}, abortSignal, selectedSheet = null, conversationContext = null) {
   const normalizedQuestion = (doc.kind === "pdf" ? normalizePdfQuestion(question) : question).trim().replace(/\s+/g, " ");
   if(doc.kind==='spreadsheet'){
-    const plan=planSpreadsheetQuestion(doc.sheets,normalizedQuestion,{selectedSheet});
+    const plan=planSpreadsheetQuestion(doc.sheets,normalizedQuestion,{selectedSheet,context:conversationContext});
     if(plan){
       if(plan.answer)return {...plan,cached:false};
       onProgress('Calculating from complete worksheet data');
@@ -1083,7 +1083,7 @@ async function analyzeDocument(doc, question, onProgress = () => {}, abortSignal
         const sheet=doc.sheets.find(s=>s.name===name);
         results.push(doc.storageVersion===2?await querySpreadsheetInWorker({mode:'chat',sheet:{...sheet},filename:path.join(documentStorePath,`${doc.fileId}.sheets`,sheet.dataFile),options:{plan}},{signal:abortSignal}):answerSheetQuestion(sheet,plan));
       }
-      if(results.length===1)return {...results[0],cached:false};
+      if(results.length===1){const result={...results[0],cached:false};if(result.calculation)result.queryContext={worksheet:result.calculation.worksheet,filters:result.calculation.filters||plan.filters||[],columns:result.calculation.columns||plan.contextColumns||[]};return result;}
       return {answer:results.map(r=>r.answer).join('\n\n'),source:'local-spreadsheet',references:results.flatMap(r=>r.references||[]),calculations:results.map(r=>r.calculation),clarification:results.some(r=>r.clarification),cached:false};
     }
     if(/\b(how much|how many|calculate|percentage|percent|ratio|median|difference)\b/i.test(normalizedQuestion))return {answer:'Please specify the worksheet, an exact column name, and a supported calculation (count rows, sum, average, minimum, maximum, distinct values, or monthly trend). Complex expressions need explicit definitions; no figures have been guessed.',source:'local-spreadsheet',clarification:true};
@@ -1292,7 +1292,9 @@ async function validateQuestionRequest(req, res) {
     try{await workspaceActivity.record(req.ownerHash,saved?`question:${conversationId}:${saved.id}`:`question:request:${fileId}:${questionId||crypto.randomUUID()}`,'question',saved?.createdAt);}
     catch{res.status(503).json({error:'Could not record the submitted question. Please retry.'});return null;}
   }
-  return { doc, question: question.trim(), selectedSheet };
+  const priorAssistant=selectedConversation?.messages?.findLast(message=>message.role==='assistant'&&message.queryContext?.worksheet===doc.sheets?.find(sheet=>sheet.name===message.queryContext.worksheet)?.name);
+  const context=priorAssistant?.queryContext&&Array.isArray(priorAssistant.queryContext.filters)?priorAssistant.queryContext:null;
+  return { doc, question: question.trim(), selectedSheet,context };
 }
 
 app.post("/api/ai/ask", async (req, res) => {
@@ -1300,14 +1302,14 @@ app.post("/api/ai/ask", async (req, res) => {
   if (!request) return;
   res.setTimeout(0);
   try {
-    const result = await analyzeDocument(request.doc, request.question,undefined,undefined,request.selectedSheet);
+    const result = await analyzeDocument(request.doc, request.question,undefined,undefined,request.selectedSheet,request.context);
     res.json({ ...result, cached: Boolean(result.cached), retryable: Boolean(result.retryable) });
   }
   catch (error) {
     logGeminiError(error);
     const geminiStatus = getHttpStatus(error);
     const responseStatus = [400, 401, 403, 404, 408, 413, 422, 429, 500, 503, 504].includes(geminiStatus) ? geminiStatus : 502;
-    res.status(responseStatus).json({ error: userFacingGeminiError(error) });
+    res.status(responseStatus).json(geminiFailurePayload(error));
   }
 });
 
@@ -1349,12 +1351,13 @@ app.post("/api/ai/ask/progress", async (req, res) => {
       (stage, detail = {}) => sendSse(res, "progress", { stage, ...detail }),
       controller.signal,
       request.selectedSheet
+      ,request.context
     );
     if (clientConnected) sendSse(res, "complete", { ...result, cached: Boolean(result.cached), retryable: Boolean(result.retryable) });
   } catch (error) {
     if (!controller.signal.aborted) {
       logGeminiError(error);
-      if (clientConnected) sendSse(res, "failure", { error: userFacingGeminiError(error), status: getHttpStatus(error) });
+      if (clientConnected) sendSse(res, "failure", geminiFailurePayload(error));
     }
   } finally {
     clearInterval(heartbeat);

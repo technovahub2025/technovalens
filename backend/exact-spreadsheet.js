@@ -1,15 +1,36 @@
 import { isBlank, parseNumeric, analyzeDataset } from './analytics.js';
+import {normalizeCalendarDate} from './date-normalization.js';
+import {classifyColumns} from './column-semantics.js';
 
 const normalize=value=>String(value??'').toLocaleLowerCase().replace(/[^\p{L}\p{N}%]+/gu,' ').trim().replace(/\s+/g,' ');
 const contains=(text,label)=>` ${normalize(text)} `.includes(` ${normalize(label)} `);
 const escape=value=>value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
 const format=value=>value==null?'not available':new Intl.NumberFormat('en',{maximumFractionDigits:10}).format(value);
-const validDate=value=>/^\d{4}-\d\d-\d\d$/.test(value)&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString().slice(0,10)===value;
 const clarify=message=>({answer:`Please specify ${message}`,clarification:true,source:'local-spreadsheet',references:[]});
 const letter=index=>{let result='';for(let n=index+1;n;n=Math.floor((n-1)/26))result=String.fromCharCode(65+(n-1)%26)+result;return result;};
 const orderIdColumns=sheet=>sheet.columns.filter(column=>normalize(column)==='order id');
 const orderCount=/\b(?:(?:how many|number of|count(?: of)?|total)\s+(?:(?:unique|distinct)\s+)?orders?|order count)\b/i;
 const lookupIntent=/\border[\s_-]*id\s*(?:(?:equals?|is)\s+|[=:]\s*|["']|[\p{L}\p{N}])/iu;
+const operations=new Set(['sheets','columns','orders','distinct','duplicates','missing','count','average','max','min','sum','trend','summary','lookup','list']);
+export function validateSpreadsheetOperation(sheet,operation){
+  if(!sheet||!Array.isArray(sheet.columns)||!operations.has(operation.operation))return {valid:false,reason:'unsupported operation'};
+  const filters=operation.filters||[];if(!Array.isArray(filters)||filters.length>12)return {valid:false,reason:'too many filters'};
+  const roles=classifyColumns(sheet);
+  for(const filter of filters){
+    if(!filter||!sheet.columns.includes(filter.column)||!['=','!=','contains','>','<','>=','<=','between'].includes(filter.operator)||typeof filter.value!=='string'||filter.value.length>100)return {valid:false,reason:'invalid filter'};
+    const values=sheet.rows.map(row=>row[filter.column]).filter(value=>!isBlank(value));
+    const numericColumn=values.length>0&&values.filter(value=>parseNumeric(value)!==null).length/values.length>=.8;
+    if(filter.operator==='between'&&(!normalizeCalendarDate(filter.value)||!normalizeCalendarDate(filter.end)||normalizeCalendarDate(filter.value)>normalizeCalendarDate(filter.end)))return {valid:false,reason:'invalid date range'};
+    const role=roles[filter.column]?.role;
+    if(['>','<','>=','<='].includes(filter.operator)&&!(role==='date'?normalizeCalendarDate(filter.value):numericColumn&&parseNumeric(filter.value)!==null))return {valid:false,reason:'filter value does not match the column type'};
+    if(filter.operator==='between'&&role!=='date')return {valid:false,reason:'date ranges require a date column'};
+    if(role==='date'&&['=','!='].includes(filter.operator)&&!normalizeCalendarDate(filter.value))return {valid:false,reason:'date filter needs a recognized calendar date'};
+  }
+  for(const column of [...(operation.columns||[]),...(operation.sort?[operation.sort.column]:[]),...(operation.group?[operation.group]:[])])if(!sheet.columns.includes(column))return {valid:false,reason:'unknown worksheet column'};
+  if(operation.sort&&(!['asc','desc'].includes(operation.sort.direction)||!['string','number','date'].includes(operation.sort.type||'string')))return {valid:false,reason:'invalid sort operation'};
+  return {valid:true};
+}
+const columnMentioned=(question,column)=>{const q=` ${normalize(question)} `,name=normalize(column);return contains(question,column)||q.includes(` ${name}s `)||name.endsWith('s')&&q.includes(` ${name.slice(0,-1)} `);};
 
 export function resolveWorksheetScope(sheets,question,selectedSheet=null) {
   if(selectedSheet!=null&&(typeof selectedSheet!=='string'||!sheets.some(sheet=>sheet.name===selectedSheet)))return clarify('an existing selected worksheet. The selection is stale or invalid.');
@@ -28,7 +49,7 @@ export function resolveWorksheetScope(sheets,question,selectedSheet=null) {
   return clarify(`the worksheet (${sheets.map(sheet=>sheet.name).join(', ')}). No worksheet has been assumed.`);
 }
 
-export function planSpreadsheetQuestion(sheets,question,{selectedSheet=null}={}) {
+export function planSpreadsheetQuestion(sheets,question,{selectedSheet=null,context=null}={}) {
   const q=String(question).trim();
   const requestedAggregations=[['sum',/\b(sum|total|combined)\b/i],['average',/\b(average|avg|mean)\b/i],['max',/\b(highest|maximum|max|largest)\b/i],['min',/\b(lowest|minimum|min|smallest)\b/i]].filter(([,pattern])=>pattern.test(q)).map(([operation])=>operation);
   const minmax=requestedAggregations.length===2&&requestedAggregations.includes('min')&&requestedAggregations.includes('max');
@@ -38,13 +59,21 @@ export function planSpreadsheetQuestion(sheets,question,{selectedSheet=null}={})
     /\b(duplicate|duplicated)\b/i.test(q)?'duplicates':/\b(missing|null|blank|empty)\b/i.test(q)&&!/(where|with|only).*\b(missing|null|blank|empty)\b/i.test(q)?'missing':
     /\b(how many|number of|count(?: of)?|total)\b.*\b(rows?|records?)\b|\b(row|record) count\b/i.test(q)?'count':
     /\b(average|avg|mean)\b/i.test(q)?'average':/\b(highest|maximum|max|largest|most)\b/i.test(q)?'max':/\b(lowest|minimum|min|smallest|least)\b/i.test(q)?'min':
-    /\b(sum|total|combined)\b/i.test(q)?'sum':/\b(trend|monthly|over time|growth)\b/i.test(q)?'trend':lookupIntent.test(q)?'lookup':/\b(summary|summarize|summarise|overview|key metrics)\b/i.test(q)?'summary':null;
+    /\b(sum|total|combined)\b/i.test(q)?'sum':/\b(trend|monthly|over time|growth)\b/i.test(q)?'trend':lookupIntent.test(q)?'lookup':/\b(summary|summarize|summarise|overview|key metrics)\b/i.test(q)?'summary':/\b(list|show|which|find|display)\b/i.test(q)?'list':null;
+  if(!operation&&/\b(number|count)\b.*\b(projects?|items?|records?|rows?)\b/i.test(q))operation='count';
   if(/\b(recommend|recommendations|interpret|explain|insights|comprehensive|full analysis)\b/i.test(q)&&!operation)return null;
+  if(!operation&&/\b(projects?|orders?|customers?|records?|items?)\b/i.test(q)&&/\b(with|where|whose|have|has|in|at|over|under|above|below|greater|less)\b/i.test(q)&&sheets.some(sheet=>sheet.columns.some(column=>columnMentioned(q,column))||/\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b/.test(q)))operation='list';
+  if(!operation&&/\b(how many|count)\b/i.test(q))operation='count';
   if(!operation)return null;
   if(operation==='sheets')return {answer:`There are ${sheets.length} worksheets: ${sheets.map(s=>s.name).join(', ')}.`,source:'local-spreadsheet',references:[]};
-  const scope=resolveWorksheetScope(sheets,q,selectedSheet);
+  const contextual=Boolean(context&&Array.isArray(context.filters)&&/\b(they|them|their|those|these|there|this|that|same|are there|matching ones)\b/i.test(q));
+  const scope=contextual&&sheets.some(sheet=>sheet.name===context.worksheet)?{sheetNames:[context.worksheet]}:resolveWorksheetScope(sheets,q,selectedSheet);
   if(scope.answer)return scope;
-  return {operation,question:q,...scope};
+  const sortMatch=q.match(/\b(?:sort(?:ed)? by|order by)\s+(.+?)(?:\s+(ascending|descending|asc|desc))?\s*$/i);
+  const sortColumn=sortMatch&&sheets.find(sheet=>scope.sheetNames.includes(sheet.name))?.columns.find(column=>normalize(column)===normalize(sortMatch[1].replace(/\s+(ascending|descending|asc|desc)$/i,'')));
+  const sortSheet=sheets.find(sheet=>scope.sheetNames.includes(sheet.name));
+  const sortType=sortColumn?(classifyColumns(sortSheet)[sortColumn]?.role==='date'?'date':sortSheet.rows.filter(row=>!isBlank(row[sortColumn])).length&&sortSheet.rows.filter(row=>!isBlank(row[sortColumn])&&parseNumeric(row[sortColumn])!==null).length/sortSheet.rows.filter(row=>!isBlank(row[sortColumn])).length>=.8?'number':'string'):null;
+  return {operation,question:q,...scope,...(sortColumn?{sort:{column:sortColumn,direction:/desc/i.test(sortMatch[2]||'')?'desc':'asc',type:sortType}}:{}),...(contextual?{filters:context.filters,contextual:true}:{}),...(contextual&&Array.isArray(context.columns)?{contextColumns:context.columns}:{})};
 }
 
 function ranges(values){
@@ -61,21 +90,36 @@ function referenceText(reference){
   return `Source: worksheet "${reference.worksheet}"; ${columns}; ${reference.rowKind==='excel'?'Excel':'normalized data'} rows ${rows}${reference.omittedRanges?` (+${reference.omittedRanges} further ranges)`:''}; ${reference.matchedRows} matching records.`;
 }
 
-function filterRows(sheet,question){
+function filterRows(sheet,question,inherited=[]){
   const q=question.replace(/[?!.]+$/,'');const conditions=[];
-  if(/\b(last|previous|recent|top|bottom|less than|more than|greater than|before|after|excluding|without|deduplicat|unique rows)\b/i.test(q))return {error:clarify('explicit column comparisons and ISO date boundaries. Relative periods, ranking and deduplication rules are not assumed.')};
-  if(/\bor\b|\bexcept\b|\bexcluding\b/i.test(q))return {error:clarify('separate questions with explicit supported AND filters. OR and exclusion expressions are not inferred.')};
-  for(const column of sheet.columns){
-    const expression=new RegExp(`${escape(column)}\\s*(>=|<=|!=|=|>|<|equals?|is|contains)\\s*(.+?)(?=\\s+and\\s+(?:${sheet.columns.map(escape).join('|')})\\s*(?:>=|<=|!=|=|>|<|equals?|is|contains)|$)`,'i');
-    const match=q.match(expression);if(!match)continue;
-    const value=match[2].trim().replace(/^['"]|['"]$/g,'');
-    conditions.push({column,operator:match[1].toLowerCase(),value});
+  for(const condition of inherited){if(!condition||!sheet.columns.includes(condition.column)||!['=','!=','contains','>','<','>=','<=','between'].includes(condition.operator)||typeof condition.value!=='string')return {error:clarify('a valid prior filter context; please repeat the filter.')};conditions.push({...condition,inherited:true});}
+  const noCurrent=()=>!conditions.some(condition=>!condition.inherited);
+  if(/\b(last|previous|recent|top|bottom|before|after|excluding|without|deduplicat|unique rows)\b/i.test(q))return {error:clarify('an explicit column comparison and value. Relative periods, ranking and deduplication rules are not assumed.')};
+  if(/\bexcept\b|\bexcluding\b/i.test(q))return {error:clarify('an explicit exclusion rule for the filter.')};
+  for(const [group,clause] of q.split(/\s+or\s+/i).entries())for(const column of sheet.columns){
+    const expression=new RegExp(`${escape(column)}\\s*(>=|<=|!=|=|>|<|equals?|is|contains)\\s*(.+?)(?=\\s+and\\s+(?:${sheet.columns.map(escape).join('|')})\\s*(?:>=|<=|!=|=|>|<|equals?|is|contains)|$)`,'ig');
+    for(const match of clause.matchAll(expression)){
+      let value=match[2].trim().replace(/^['"]|['"]$/g,'');if(normalizeCalendarDate(value))value=normalizeCalendarDate(value);
+      const operator=match[1].toLowerCase();conditions.push({column,operator:['is','equals','equal'].includes(operator)?'=':operator,value,group});
+    }
   }
-  const between=q.match(new RegExp(`(${sheet.columns.map(escape).join('|')})\\s+between\\s+(\\d{4}-\\d{2}-\\d{2})\\s+and\\s+(\\d{4}-\\d{2}-\\d{2})`,'i'));
-  if(between){if(!validDate(between[2])||!validDate(between[3])||between[2]>between[3])return {error:clarify('a valid ascending ISO date range (YYYY-MM-DD).')};const column=sheet.columns.find(c=>c.toLowerCase()===between[1].toLowerCase());conditions.push({column,operator:'between',value:between[2],end:between[3]});}
-  if(/\b(where|with|only|between)\b/i.test(q)&&!conditions.length)return {error:clarify('the filter as Column = value, Column > number, or Date between YYYY-MM-DD and YYYY-MM-DD.')};
+  const dateToken='(?:\\d{4}-\\d{1,2}-\\d{1,2}|\\d{1,2}[-/]\\d{1,2}[-/]\\d{2,4}|\\d{1,2}\\s+[A-Za-z]+\\s+\\d{4}|[A-Za-z]+\\s+\\d{1,2},?\\s+\\d{4})';
+  const between=q.match(new RegExp(`(${sheet.columns.map(escape).join('|')})\\s+between\\s+(${dateToken})\\s+and\\s+(${dateToken})`,'i'));
+  if(between){const start=normalizeCalendarDate(between[2]),end=normalizeCalendarDate(between[3]);if(!start||!end||start>end)return {error:clarify('a valid ascending date range.')};const column=sheet.columns.find(c=>c.toLowerCase()===between[1].toLowerCase());conditions.push({column,operator:'between',value:start,end});}
+  if(noCurrent()){
+    const normalizedColumns=sheet.columns.map(column=>({column,key:normalize(column)}));
+    const dateValue=q.match(/\b(?:\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{1,2}\s+[A-Za-z]+\s+\d{4}|[A-Za-z]+\s+\d{1,2},?\s+\d{4}|\d{4}-\d{1,2}-\d{1,2})\b/);
+    if(dateValue){const target=normalizeCalendarDate(dateValue[0]);const column=normalizedColumns.filter(({column,key})=>/date|dated|lead/.test(key)&&(/lead/.test(key)?/lead/.test(normalize(q)):true)).sort((a,b)=>b.key.length-a.key.length)[0]?.column;if(column&&target)conditions.push({column,operator:'=',value:target});}
+    const cmp=q.match(/\b(?:greater than|more than|above|over|less than|below|under)\s+([+-]?[\d,.]+)\b/i)||q.match(/\b(?:revision|stage|quantity|amount|value)\s*(>=|<=|>|<|=|equals?\s+)\s*([+-]?[\d,.]+)/i);
+    if(cmp){const value=cmp[2]||cmp[1],column=normalizedColumns.find(({key})=>new RegExp(`\\b${key}\\b`,'i').test(q))?.column||normalizedColumns.find(({key})=>/revision|stage/.test(key))?.column;if(column&&parseNumeric(value)!==null)conditions.push({column,operator:cmp[1]?.match(/^(>|<|>=|<=|=)/)?.[1]||(/greater|more|above|over/i.test(cmp[0])?'>':'<'),value:String(parseNumeric(value))});}
+    if(noCurrent()){
+      for(const {column} of normalizedColumns){const escaped=escape(column);const m=q.match(new RegExp(`\\b(?:where|with|only|whose|that has|that have)\\s+${escaped}\\s*(?:(?:is|equals?|=)\\s*)?([^,;?]+?)(?=\\s+(?:and|or)\\s+|$)`,'i'));if(m){const value=m[1].trim().replace(/[?.!]+$/,'');if(value&&!/^(greater|less|between|contains|near|approximately|around)\b/i.test(value)){conditions.push({column,operator:'=',value:normalizeCalendarDate(value)||value});break;}}}
+      const aliasMatch=q.match(/\b(?:in|at)\s+(?:stage|status|revision)\s+(\d+(?:\.\d+)?)\b/i);if(aliasMatch){const column=normalizedColumns.find(({key})=>key.includes('stage')||key.includes('revision'))?.column;if(column)conditions.push({column,operator:'=',value:aliasMatch[1]});}
+    }
+  }
+  if(/\b(where|with|only|between)\b/i.test(q)&&noCurrent())return {error:clarify('which column and value to filter, such as Lead date = 2026-09-16.')};
   const tail=q.match(/\bfor\s+["']?([^"']+)["']?$/i);
-  if(!conditions.length&&tail&&!sheet.columns.some(c=>normalize(c).endsWith(normalize(tail[0])))){
+  if(noCurrent()&&tail&&!sheet.columns.some(c=>normalize(c).endsWith(normalize(tail[0])))){
     const wanted=tail[1].trim();
     const possible=sheet.columns.filter(c=>sheet.rows.some(row=>String(row[c]??'').toLowerCase()===wanted.toLowerCase()));
     if(possible.length===1)conditions.push({column:possible[0],operator:'=',value:wanted});
@@ -84,18 +128,20 @@ function filterRows(sheet,question){
   }
   for(const condition of conditions)if(['>','<','>=','<='].includes(condition.operator)&&parseNumeric(condition.value)===null&&!/^\d{4}-\d\d-\d\d$/.test(condition.value))return {error:clarify('a numeric threshold or an ISO date (YYYY-MM-DD).')};
   const indices=[];
-  sheet.rows.forEach((row,index)=>{if(conditions.every(({column,operator,value,end})=>{
+  const matches=({column,operator,value,end},row)=>{
     const cell=row[column],raw=String(cell??'').trim(),target=value.trim();
-    if(operator==='between')return raw.slice(0,10)>=target&&raw.slice(0,10)<=end;
+    if(operator==='between'){const normalized=normalizeCalendarDate(cell);return normalized!==null&&normalized>=target&&normalized<=end;}
     if(/^(?:not )?(blank|missing|null|empty)$/i.test(target)){const invert=operator==='!='!==/^not /i.test(target);return invert?!isBlank(cell):isBlank(cell);}
     if(operator==='contains')return raw.toLowerCase().includes(target.toLowerCase());
     if(['>','<','>=','<='].includes(operator)){
       if(isBlank(cell))return false;
-      const date=/^\d{4}-\d\d-\d\d$/.test(target),a=date?raw.slice(0,10):parseNumeric(cell),b=date?target:parseNumeric(target);
+      const date=normalizeCalendarDate(target)!==null,a=date?normalizeCalendarDate(cell):parseNumeric(cell),b=date?normalizeCalendarDate(target):parseNumeric(target);
       if(a===null)return false;return operator==='>'?a>b:operator==='<'?a<b:operator==='>='?a>=b:a<=b;
     }
-    const equal=raw.toLowerCase()===target.toLowerCase();return operator==='!='?!equal:equal;
-  }))indices.push(index);});
+    const dateTarget=normalizeCalendarDate(target),dateCell=normalizeCalendarDate(cell);const equal=dateTarget?dateCell===dateTarget:raw.toLowerCase()===target.toLowerCase();return operator==='!='?!equal:equal;
+  };
+  const matchesGroups=(list,row)=>!list.length||[...new Set(list.map(condition=>condition.group??0))].some(group=>list.filter(condition=>(condition.group??0)===group).every(condition=>matches(condition,row)));
+  sheet.rows.forEach((row,index)=>{const prior=conditions.filter(condition=>condition.inherited),current=conditions.filter(condition=>!condition.inherited);if(matchesGroups(prior,row)&&matchesGroups(current,row))indices.push(index);});
   return {indices,conditions};
 }
 
@@ -122,14 +168,20 @@ export function answerSheetQuestion(sheet,plan){
     const answer=indices.length?`${indices.length} matching records for ${columns[0]} "${value}" in ${sheet.name}:\n${rows.map(row=>`${reference.rowKind==='excel'?'Excel':'Normalized data'} row ${row.row}: ${sheet.columns.map(column=>`${column}: ${String(row.values[column]??'(blank)')}`).join('; ')}`).join('\n')}${indices.length>rows.length?`\nShowing ${rows.length} of ${indices.length} matches; all stored rows were searched.`:''}`:`No records match ${columns[0]} "${value}" in ${sheet.name}. All ${sheet.rows.length} stored rows were searched.`;
     return {answer:`${answer}\n\n${referenceText(reference)}`,source:'local-spreadsheet',references:[reference],calculation:{operation,worksheet:sheet.name,column:columns[0],lookupValue:value,matchedRows:indices.length,rows}};
   }
-  const {indices,conditions,error}=filterRows(sheet,question);if(error)return error;
+  let {indices,conditions,error}=filterRows(sheet,question,plan.filters||[]);if(error)return error;
+  if(plan.sort){const valid=validateSpreadsheetOperation(sheet,{...plan,filters:conditions});if(!valid.valid)return clarify(`a valid sorting column (${valid.reason}).`);indices=indices.slice().sort((a,b)=>{const left=sheet.rows[a][plan.sort.column],right=sheet.rows[b][plan.sort.column];let cmp;if(plan.sort.type==='date')cmp=(normalizeCalendarDate(left)||'').localeCompare(normalizeCalendarDate(right)||'');else{const x=parseNumeric(left),y=parseNumeric(right);cmp=x!==null&&y!==null?x-y:String(left??'').localeCompare(String(right??''),undefined,{numeric:true,sensitivity:'base'});}return cmp*(plan.sort.direction==='desc'?-1:1);});}
+  const validation=validateSpreadsheetOperation(sheet,{...plan,filters:conditions});if(!validation.valid)return clarify(`a valid spreadsheet operation (${validation.reason}).`);
   const selected=indices.map(index=>sheet.rows[index]);
-  const byClause=question.match(/\bby\s+(.+?)(?=\s+where\s+|$)/i);
-  const groupedColumn=byClause?sheet.columns.find(c=>normalize(byClause[1])===normalize(c)):null;
+  const groupQuestion=question.replace(/\b(?:sort(?:ed)? by|order by)\s+.+$/i,'');
+  const byClause=groupQuestion.match(/\bby\s+(.+?)(?=\s+where\s+|$)/i);
+  const groupedColumn=byClause?sheet.columns.find(c=>normalize(byClause[1])===normalize(c)||columnMentioned(byClause[1],c)):null;
   if(byClause&&!groupedColumn&&!/\bmonth\b/i.test(byClause[1]))return clarify('an exact grouping column using "by Column".');
   const stats=sheet.analytics||analyzeDataset(sheet);
-  const numeric=stats.types.numeric;
-  let metricCandidates=numeric.filter(c=>contains(q,c));
+  const numeric=sheet.columns.filter(column=>{const values=sheet.rows.map(row=>row[column]).filter(value=>!isBlank(value));return values.length>0&&values.filter(value=>parseNumeric(value)!==null).length/values.length>=.8;});
+  const roles=classifyColumns(sheet);
+  const requestedColumns=sheet.columns.filter(column=>columnMentioned(question,column));
+  if(!requestedColumns.length&&plan.contextual&&plan.contextColumns?.every(column=>sheet.columns.includes(column)))requestedColumns.push(...plan.contextColumns);
+  let metricCandidates=numeric.filter(c=>columnMentioned(q,c));
   metricCandidates=metricCandidates.filter(c=>!metricCandidates.some(other=>other!==c&&normalize(other).includes(normalize(c))));
   const quotedMetric=q.match(/\bcolumn\s+"([^"]+)"/i)?.[1];
   const metric=quotedMetric?numeric.find(column=>column===quotedMetric):metricCandidates.length===1?metricCandidates[0]:null;
@@ -138,8 +190,18 @@ export function answerSheetQuestion(sheet,plan){
   const reference=source(sheet,indices,[...new Set([...(metric?[metric]:[]),...conditions.map(c=>c.column)])]);
   let answer,calculation={operation,worksheet:sheet.name,matchedRows:indices.length,filters:conditions};
   if(operation==='columns')answer=`There are ${sheet.columns.length} columns in ${sheet.name}: ${sheet.columns.join(', ')}.`;
+  else if(operation==='list'){
+    let columns=requestedColumns;
+    const nameColumns=sheet.columns.filter(column=>roles[column]?.role==='name').slice(0,1);
+    if(nameColumns.length&&/\bprojects?\b/i.test(question)&&!columns.some(column=>roles[column]?.role==='name'))columns=[...nameColumns,...columns];
+    if(!columns.length)columns=nameColumns;
+    if(!columns.length)columns=sheet.columns.slice(0,Math.min(5,sheet.columns.length));
+    const display=selected.slice(0,100).map((row,i)=>({excelRow:sheet.sourceRows?.[indices[i]]??indices[i]+1,...Object.fromEntries(columns.map(column=>[column,row[column]??'']))}));
+    calculation={...calculation,columns,rows:display};reference.columns=columns.map(name=>({name,letter:letter(sheet.columns.indexOf(name))}));
+    answer=display.length?`${indices.length} matching record${indices.length===1?'':'s'} in ${sheet.name}:\n${display.map(row=>`Excel row ${row.excelRow}: ${columns.map(column=>`${column}: ${String(row[column]??'(blank)')}`).join('; ')}`).join('\n')}${indices.length>display.length?`\nShowing ${display.length} of ${indices.length} rows.`:''}`:`No matching records were found in ${sheet.name}.`;
+  }
   else if(operation==='distinct'){
-    const columns=sheet.columns.filter(c=>contains(q,c));if(columns.length!==1)return clarify('the column whose distinct values should be counted.');
+    const columns=sheet.columns.filter(c=>columnMentioned(q,c));if(columns.length!==1)return clarify('the column whose distinct values should be counted.');
     const value=new Set(selected.map(row=>row[columns[0]]).filter(v=>!isBlank(v)).map(String)).size;calculation={...calculation,column:columns[0],value};answer=`There are ${value} distinct nonblank values in ${columns[0]} in ${sheet.name}.`;
   }
   else if(operation==='orders'){
@@ -169,7 +231,8 @@ export function answerSheetQuestion(sheet,plan){
     answer=`There are ${value} ${operation==='duplicates'?'duplicate rows beyond their first occurrence':'missing cells'} in ${sheet.name}.`;calculation.value=value;
   }else if(operation==='summary'){
     const filtered=conditions.length?analyzeDataset({...sheet,rows:selected,analytics:undefined}):stats;
-    answer=`${sheet.name} has ${indices.length} rows and ${sheet.columns.length} columns. ${numeric.slice(0,5).map(c=>`${c}: total ${format(filtered.columnStats[c].sum)}, average ${format(filtered.columnStats[c].average)}`).join('; ')}.`;
+    const metrics=numeric.filter(column=>roles[column]?.eligibleAggregate);
+    answer=`${sheet.name} has ${indices.length} rows and ${sheet.columns.length} columns. ${metrics.slice(0,5).map(c=>`${c}: total ${format(filtered.columnStats[c].sum)}, average ${format(filtered.columnStats[c].average)}`).join('; ')||'No suitable numeric business metrics were detected for automatic totals or averages.'}`;
   }else{
     const currencies=new Set(selected.map(row=>String(row[metric]??'').match(/[$€£₹]/)?.[0]).filter(Boolean));
     if(currencies.size>1)return clarify(`a single currency or an explicit conversion rule: "${metric}" contains mixed currency symbols.`);
@@ -182,7 +245,7 @@ export function answerSheetQuestion(sheet,plan){
       const dates=stats.types.date,mentioned=dates.filter(c=>contains(question,c));const date=mentioned.length===1?mentioned[0]:dates.length===1?dates[0]:null;
       if(!date)return clarify('one ISO date column for the monthly trend.');
       const periods=new Map();let omitted=0;
-      for(const row of selected){const n=parseNumeric(row[metric]),d=String(row[date]??'').slice(0,10);if(n===null||!validDate(d)){omitted++;continue;}const month=d.slice(0,7),state=periods.get(month)||{sum:0,count:0,min:Infinity,max:-Infinity};state.sum+=n;state.count++;state.min=Math.min(state.min,n);state.max=Math.max(state.max,n);periods.set(month,state);}
+      for(const row of selected){const n=parseNumeric(row[metric]),d=normalizeCalendarDate(row[date]);if(n===null||!d){omitted++;continue;}const month=d.slice(0,7),state=periods.get(month)||{sum:0,count:0,min:Infinity,max:-Infinity};state.sum+=n;state.count++;state.min=Math.min(state.min,n);state.max=Math.max(state.max,n);periods.set(month,state);}
       const aggregation=operation==='trend'?'sum':operation;
       const data=[...periods].sort(([a],[b])=>a.localeCompare(b)).map(([period,state])=>({period,value:aggregation==='average'?state.sum/state.count:aggregation==='min'?state.min:aggregation==='max'?state.max:state.sum}));
       reference.columns.push({name:date,letter:letter(sheet.columns.indexOf(date))});

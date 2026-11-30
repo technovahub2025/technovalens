@@ -56,7 +56,7 @@ export function userFacingGeminiError(error) {
   if (error?.geminiNotConfigured) return "AI is not configured. Contact the administrator.";
   if (error?.appBudgetExceeded) return "TECHNOVALENS has reached its daily Gemini safety budget. Try a locally calculated question or continue tomorrow.";
   if (error?.geminiQueueTimeout) return "The AI request waited too long in the Gemini queue. Please try again shortly.";
-  if (status === 504) return "Gemini timed out. Try a shorter PDF or ask for a more focused question.";
+  if (status === 504||status===408) return "Gemini timed out. Try a shorter PDF or ask for a more focused question.";
   if (status === 503) return "Gemini is temporarily unavailable. Please try again shortly.";
   if (status === 429) {
     if (error?.geminiBothModelQuotasExhausted) return "The daily Gemini request quotas for both configured models are exhausted. Try again after the quota resets or use a project with available model quota.";
@@ -68,6 +68,20 @@ export function userFacingGeminiError(error) {
   if (status === 500) return "Gemini encountered an internal error. Please try again shortly.";
   if (status === 401) return "Gemini authentication failed. Check the backend API key configuration.";
   if (status === 403) return "Gemini access is forbidden. Check the API key permissions and model access.";
+  if(!status&&/ECONN|ENOTFOUND|EAI_AGAIN|network|fetch failed|socket|connection/i.test(`${error?.code||''} ${error?.message||''}`))return "A network error prevented the AI service from responding. Check the connection and retry this question.";
   if (status === 400 || status === 404 || status === 422) return "Gemini rejected this request. Try a shorter question or document, and check that the configured model supports this request.";
   return "Gemini could not analyse this file after retries. Please try again.";
 }
+
+export function geminiErrorCode(error){
+  const status=getHttpStatus(error);
+  if(error?.geminiNotConfigured)return 'GEMINI_NOT_CONFIGURED';
+  if(error?.appBudgetExceeded)return 'GEMINI_APP_BUDGET_EXCEEDED';
+  if(error?.geminiQueueTimeout||status===504)return 'GEMINI_TIMEOUT';
+  if(status===429)return isDailyGeminiQuotaError(error)?'GEMINI_QUOTA_EXCEEDED':'GEMINI_RATE_LIMITED';
+  if(status===401||status===403)return 'GEMINI_PROVIDER_AUTH_FAILED';
+  if(status===503||status===500)return 'GEMINI_UNAVAILABLE';
+  if(!status&&/ECONN|ENOTFOUND|EAI_AGAIN|network|fetch failed|socket|connection/i.test(`${error?.code||''} ${error?.message||''}`))return 'GEMINI_NETWORK_ERROR';
+  return 'GEMINI_PROVIDER_ERROR';
+}
+export function geminiFailurePayload(error){return {code:geminiErrorCode(error),error:userFacingGeminiError(error),status:getHttpStatus(error)};}

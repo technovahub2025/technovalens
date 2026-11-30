@@ -82,12 +82,15 @@ function apiErrorMessage(error, fallback = "The request could not be completed."
   }
 
   if (status === 403) {
+    if(String(error?.apiCode||response?.data?.code||'').startsWith('GEMINI_'))return message||'The Gemini provider rejected the configured credentials or access.';
     return "Backend access is forbidden. Check your API permissions.";
   }
 
   if (status === 502) {
-    return "The backend could not get a response from Gemini.";
+    return message || "The backend could not get a response from Gemini.";
   }
+
+  if(status===401)return message||'The AI provider rejected the request.';
 
   if (status >= 500) {
     return message || "The service could not complete this request. Please try again shortly.";
@@ -625,6 +628,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       let answerSource = "gemini";
       let answerCached = false;
       let answerRetryable = false;
+      let answerQueryContext = null;
       let useJsonFallback = false;
 
       // -----------------------------------------------
@@ -726,6 +730,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                 answerCached = Boolean(payload.cached);
                 answerRetryable = Boolean(payload.retryable);
+                answerQueryContext = payload.queryContext || null;
               }
 
               if (eventName === "failure") {
@@ -738,6 +743,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                 error.analysisFailed = true;
                 error.apiStatus = payload.status;
+                error.apiCode = payload.code;
 
                 throw error;
               }
@@ -796,6 +802,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
           answerCached = Boolean(data.cached);
           answerRetryable = Boolean(data.retryable);
+          answerQueryContext = data.queryContext || null;
 
         } catch (fallbackError) {
           throw new Error(
@@ -820,6 +827,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
         text: safeText(answer, "I couldn't produce an answer."),
         source: answerSource,
         cached: answerCached,
+        ...(answerQueryContext?{queryContext:answerQueryContext}:{}),
 
         ...(answerRetryable
           ? {
