@@ -9,7 +9,9 @@ export function geminiConfig(env = process.env) {
   const fallbackModel = model(env.GEMINI_FALLBACK_MODEL || env.FALLBACK_GEMINI_MODEL, 'gemini-3.1-flash-lite');
   const timeout = value => {
     const ms = Number(value);
-    return Number.isSafeInteger(ms) && ms > 0 ? Math.min(ms, AI_REQUEST_TIMEOUT_MS) : 25_000;
+    // Two sequential model attempts must fit inside the shared 90 second
+    // request deadline, with room for queueing and response handling.
+    return Number.isSafeInteger(ms) && ms > 0 ? Math.min(ms, 40_000) : 40_000;
   };
   return {
     primaryModel, fallbackModel,
@@ -82,8 +84,10 @@ export function createGeminiRouter({
   client, config, schedule, onStart, onSuccess, onFailure,
   log = (event, fields) => console.info(JSON.stringify({ event, ...fields }))
 }) {
-  return async function generate(request, { abortSignal, stage } = {}) {
+  return async function generate(request, { abortSignal, stage, onAttempt, onFallback } = {}) {
     const started = Date.now();
+    const promptChars = (request.contents || []).flatMap(content => content.parts || [])
+      .reduce((size, part) => size + String(part.text || '').length, 0);
     const deadline = aiDeadline(abortSignal);
     let model = config.primaryModel;
     let switchedFor = null;
@@ -99,6 +103,7 @@ export function createGeminiRouter({
             onStart?.(request, model);
             const attempt = aiDeadline(deadline.signal, timeoutMs, aiTimeout('Gemini generation timed out.'));
             try {
+              onAttempt?.(model);
               return await untilAborted(attempt.signal, () => client.models.generateContent({
                 ...request,
                 model,
@@ -119,7 +124,7 @@ export function createGeminiRouter({
             requestedModel: config.primaryModel, actualModel: model, providerModelVersion: response.modelVersion ?? null,
             fallbackActivated: Boolean(switchedFor), fallbackReason: switchedFor, durationMs: Date.now() - started,
             tokenUsage: usage ? { input: usage.promptTokenCount, output: usage.candidatesTokenCount, total: usage.totalTokenCount } : null,
-            success: true, stage
+            promptChars, estimatedInputTokens: Math.ceil(promptChars / 4), success: true, stage
           });
           return { text: response.text, model };
         } catch (error) {
@@ -134,13 +139,15 @@ export function createGeminiRouter({
           if (!config.fallbackEnabled || !reason || deadline.signal.aborted) throw error;
           primaryError = error;
           switchedFor = reason;
+          onFallback?.(reason);
         }
       }
     } catch (error) {
       log('gemini.generation', {
         requestedModel: config.primaryModel, actualModel: null, lastAttemptedModel: model,
         fallbackActivated: Boolean(switchedFor), fallbackReason: switchedFor, durationMs: Date.now() - started,
-        tokenUsage: null, success: false, status: getHttpStatus(error) || null, stage
+        tokenUsage: null, success: false, status: getHttpStatus(error) || null, stage,
+        promptChars, estimatedInputTokens: Math.ceil(promptChars / 4)
       });
       throw error;
     } finally {

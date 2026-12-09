@@ -30,7 +30,7 @@ const spreadsheetAliases = [
 
 const bestMonth = /\bmonth\b.*\b(best|highest|top|lowest|worst)\b|\b(best|highest|top|lowest|worst)\b.*\bmonth\b/i;
 const explain = /^(?:why|how so|explain (?:that|this|the result)|what does (?:that|it|this) mean|ஏன்|yen)[?!.\s]*$/iu;
-export const isSocialQuestion = question => /^(?:(?:hi|hello|hey|good (?:morning|afternoon|evening)|thanks(?: a lot)?|thank you|how are you|who are you|what can you do|nice to meet you|tell me a joke|vanakkam|nandri|வணக்கம்|நன்றி)(?:[ !?,.]+|$))+$/iu.test(question.trim());
+export const isSocialQuestion = question => /^(?:(?:hi|hello|hey|good (?:morning|afternoon|evening)|thanks?(?: a lot| so much)?(?: for (?:your )?(?:help|assistance|time|support))?|thank you(?: so much| very much)?(?: for (?:your )?(?:help|assistance|time|support))?|how are you|who are you|what can you do|nice to meet you|tell me a joke|vanakkam|nandri|வணக்கம்|நன்றி)(?:[ !?,.]+|$))+$/iu.test(question.trim());
 
 export function compactHistory(messages, beforeIndex = messages.length) {
   const history = [];
@@ -139,4 +139,24 @@ export function verifiedSpreadsheetFigures(answer, context) {
   const figures = text => [...text.matchAll(/[+−-]?\p{Nd}[\p{Nd},]*(?:\.\p{Nd}+)?%?/gu)].map(match => match[0].replace(/(?<=\p{Nd}),(?=\p{Nd})|,$/gu, '').replace(/^−/, '-'));
   const supported = new Set(figures(context));
   return figures(answer).every(figure => supported.has(figure));
+}
+
+export function repairSpreadsheetFigures(answer, context) {
+  const figures = value => [...value.matchAll(/[+âˆ’-]?\p{Nd}[\p{Nd},]*(?:\.\p{Nd}+)?%?/gu)]
+    .map(match => match[0].replace(/(?<=\p{Nd}),(?=\p{Nd})|,$/gu, '').replace(/^âˆ’/, '-'));
+  const supported = new Set(figures(context));
+  const segmenter = new Intl.Segmenter('en', { granularity: 'sentence' });
+  let removed = 0;
+  const lines = answer.split(/\r?\n/).map(line => {
+    if (!line.trim()) return line;
+    const prefix = line.match(/^(\s*(?:[-*+]\s+|\d+[.)]\s+|>\s+|#{1,6}\s+)?)/)?.[0] || '';
+    const body = line.slice(prefix.length);
+    const kept = [];
+    for (const item of segmenter.segment(body)) {
+      if (figures(item.segment).every(figure => supported.has(figure))) kept.push(item.segment);
+      else removed++;
+    }
+    return kept.length ? prefix + kept.join('').trimStart() : '';
+  }).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return { answer: lines, removed };
 }

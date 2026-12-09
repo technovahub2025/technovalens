@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { pdfConversationEvidence, readablePdfFallback, validatePdfConversation } from '../pdf-conversation.js';
+import { verifiedPdfAuthor } from '../pdf-questions.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {answerPdfLocally} from '../local-document.js';
@@ -8,6 +10,45 @@ const doc={kind:'pdf',name:'TECHNOVALENS Sample Business Report',chunks:[text],p
 
 test('PDF question classifier separates lookup, calculation, summary, comparison, reasoning and recommendations',()=>{
   for(const [question,category] of [['How many total orders were recorded during Q2?','factual'],['Calculate the average of monthly revenue','calculation'],['Summarize this report','summary'],['Compare Q1 and Q2 net profit','comparison'],['Why did profitability improve?','interpretation'],['What information is missing from this report?','recommendations'],['What recommendations does the report provide?','factual']])assert.equal(classifyPdfQuestion(question).category,category,question);
+});
+
+test('PDF conversation uses complete small documents, anchors cites once, and rejects unsupported content', () => {
+  const source = { pageCount: 1, chunks: ['Page 1\nAuthor: Ada Rivers\nShared planning\nTeams agree on a practical timeline and assign named owners.\nEscalation\nTeams raise unresolved issues through a shared channel.'] };
+  assert.equal(classifyPdfQuestion('What are the main topics discussed in this document?').intent, 'topics');
+  assert.equal(classifyPdfQuestion('What is the difference between leadership and teamwork?').category, 'comparison');
+  assert.deepEqual(verifiedPdfAuthor(source), { name: 'Ada Rivers', page: 1, source: 'byline' });
+  assert.deepEqual(verifiedPdfAuthor({ ...source, chunks: ['Page 1\nA practical guide.'], pdfAuthor: 'Ada Rivers' }),
+    { name: 'Ada Rivers', source: 'metadata' });
+  assert.equal(verifiedPdfAuthor({ ...source, chunks: ['Page 1\nRobin assisted the project.'] }), null);
+  const evidence = pdfConversationEvidence(source, 'What are the main topics?', 'What are the main topics?', true);
+  assert.equal(evidence.mode, 'full-document');
+  assert.match(evidence.passages[0].text, /Ada Rivers[\s\S]*unresolved issues through a shared channel/);
+  const quote = 'Teams raise unresolved issues through a shared channel.';
+  const result = validatePdfConversation(JSON.stringify({
+    answer: 'The guide covers planning and escalation. [Page 1] (Page 1)', status: 'answered',
+    citations: [{ page: 1, quote }, { page: 1, quote }]
+  }), evidence);
+  assert.equal((result.answer.match(/Page 1/g) || []).length, 1);
+  assert.ok(!result.answer.includes(quote));
+  assert.equal(validatePdfConversation(JSON.stringify({ answer: 'Teams assigned 77 people.', status: 'answered',
+    citations: [{ page: 1, quote }] }), evidence).reason, 'unsupported-document-figure');
+  assert.equal(validatePdfConversation(JSON.stringify({ answer: 'This document discusses escalation.', status: 'answered',
+    citations: [{ page: 9, quote }] }), evidence).reason, 'no-verified-evidence-anchor');
+  const fallback = readablePdfFallback(evidence, 'topics', 'Main topics');
+  assert.match(fallback, /Document outline[\s\S]*Escalation/);
+  const unavailable = readablePdfFallback(evidence, 'interpretation', 'unresolved issues shared channel');
+  assert.match(unavailable, /reliable explanation[\s\S]*Page 1/);
+  assert.doesNotMatch(unavailable, /Teams raise unresolved issues through a shared channel/);
+});
+
+test('large PDFs retrieve bounded contextual passages from relevant pages', () => {
+  const chunks = Array.from({ length: 18 }, (_, index) => `Page ${index + 1}\n${index === 10
+    ? 'Remote operations\nThe handover checklist covers the daily decision log.\n'
+    : 'General operations\n'}${'The routine procedure describes approvals and reporting schedules.\n'.repeat(50)}`);
+  const evidence = pdfConversationEvidence({ pageCount: chunks.length, chunks }, 'How does the handover checklist work?', 'handover checklist decision log');
+  assert.equal(evidence.mode, 'relevant-sections');
+  assert.ok(evidence.passages.some(passage => passage.page === 11 && /decision log/.test(passage.text)));
+  assert.ok(evidence.passages.reduce((sum, passage) => sum + passage.text.length, 0) <= 16000);
 });
 test('actual sample report table lookups return the right metric, period and verified page',()=>{
   const orders=answerPdfLocally(doc,'How many total orders were recorded during Q2?');assert.match(orders,/Orders: 930.*Page 1/i);assert.doesNotMatch(orders,/48,50,000/);

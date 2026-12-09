@@ -5,7 +5,6 @@ const STOP_WORDS = new Set((
   "document documents file files pdf report reports page pages important main key major discuss discussed topics topic subjects subject points point overall overview summary summarize summarise explained explain tell give question answers answer shows showed according mention say saying says stated found finding findings facts describe describes information contains include includes"
 ).split(/\s+/));
 
-const TOPIC_QUESTION = /\b(topic|topics|subject|subjects|discuss(?:ed|es|ing)?|major finding|major findings|what.{0,30}document.{0,20}(?:about|discuss)|what.{0,30}pdf.{0,20}(?:about|discuss))\b/i;
 const SUMMARY_QUESTION = /\b(summary|summarize|summarise|overview|document-wide summary|executive summary)\b/i;
 const KEY_POINT_QUESTION = /\b(key points?|main points?|important points?|highlights?)\b/i;
 const CONCLUSION_QUESTION = /\b(conclusion|conclusions|takeaways?|outcomes?)\b/i;
@@ -193,33 +192,6 @@ export function answerPdfLocally(doc, question, { forceSummary = false, onDiagno
   const ranked = rankSentences(selectedSentences, terms, queryTerms);
   const allText = sentences.map(item => item.text).join("\n");
   const entities = extractNamedEntities(allText);
-
-  if (TOPIC_QUESTION.test(q)) {
-    const topicCandidates = terms.filter(item => item.count >= 2 || item.pageCoverage >= 2).slice(0, 8);
-    const topicGroups = [];
-    const used = new Set();
-    for (const heading of headings) {
-      if (topicGroups.length >= 5) break;
-      const headingTerms = termsOf(heading.text);
-      const headingMatches = ranked.filter(item => item.page === heading.page && !used.has(item.index)
-        && headingTerms.some(term => item.text.toLocaleLowerCase().includes(term)));
-      const related = headingMatches.length ? headingMatches : ranked.filter(item => item.page === heading.page && !used.has(item.index));
-      const picked = uniqueSentences(related.sort((a, b) => b.score - a.score), 2);
-      if (!picked.length) continue;
-      picked.forEach(item => used.add(item.index));
-      topicGroups.push(`- ${heading.text}${heading.page ? ` [Page ${heading.page}]` : ''}\n  ${withPages(picked).join("\n  ")}`);
-    }
-    for (const item of topicCandidates) {
-      if (topicGroups.length >= 5) break;
-      const related = ranked.filter(sentence => !used.has(sentence.index) && tokenize(sentence.text).includes(item.term));
-      const picked = uniqueSentences(related.sort((a, b) => b.score - a.score), 2);
-      if (!picked.length) continue;
-      picked.forEach(sentence => used.add(sentence.index));
-      topicGroups.push(`- ${item.term.charAt(0).toLocaleUpperCase()}${item.term.slice(1)}\n  ${withPages(picked).join("\n  ")}`);
-    }
-    if (!topicGroups.length) return finish(null, "no-document-wide-topic-evidence");
-    return finish(`Important topics discussed in ${doc.name}:\n${topicGroups.join("\n")}`);
-  }
 
   if (SUMMARY_QUESTION.test(q) && (!pageNumber || forceSummary)) {
     if (!forceSummary && doc.textLength > 18000) return finish(null, "large-document-summary-deferred-to-chunked-gemini");

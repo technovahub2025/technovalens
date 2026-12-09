@@ -9,16 +9,17 @@ import { attachStoredSheets, clearSheetCache } from './sheet-storage.js';
 import { pipeline } from 'node:stream/promises';
 import { FileConversationStore } from "./storage/file-conversation-store.js";
 import { AI_REQUEST_TIMEOUT_MS, aiDeadline, createGeminiClient, createGeminiRouter, geminiConfig, untilAborted } from "./gemini-router.js";
-import { assistantInstruction, compactHistory, contextualQuestion, interpretLanguage, localizeCalculation, verifiedSpreadsheetFigures } from "./chat-context.js";
-import { contextQuery, conversationIntent, isProjectRanking, protectAnswer, recentEntity, requestedLanguage } from "./conversation-response.js";
+import { assistantInstruction, compactHistory, contextualQuestion, interpretLanguage, localizeCalculation, repairSpreadsheetFigures, verifiedSpreadsheetFigures } from "./chat-context.js";
+import { completeTamilTranslation, contextQuery, conversationIntent, isProjectRanking, protectAnswer, recentEntity, requestedLanguage } from "./conversation-response.js";
 import { compactWorksheetReport, completeStatuses, openStatuses, presentEntityRecords, renderWorksheetBrief, reportMetrics, resolveWorksheetRoles, worksheetBriefEvidence, worksheetBriefPrompt, worksheetColumns, worksheetRolePrompt } from "./worksheet-conversation.js";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import fs from "fs";
 import path from "path";
 import { analyzeDataset, previewDataset, answerLocally, buildCompactSheetContext, hashWorkbook, normalizeQuestion } from "./analytics.js";
-import { answerPdfLocally, localLimitation } from "./local-document.js";
-import {classifyPdfQuestion,pdfAnalysisPrompt,formatPdfAnalysis,missingInformationSuggestions,pdfAnswerUsesKnownFigures,normalizePdfQuestion,answerVerifiedPdfQuestion} from './pdf-questions.js';
+import { localLimitation } from "./local-document.js";
+import {classifyPdfQuestion,missingInformationSuggestions,normalizePdfQuestion,answerVerifiedPdfQuestion,verifiedPdfAuthor} from './pdf-questions.js';
+import { pdfConversationEvidence, pdfConversationPrompt, readablePdfFallback, validatePdfConversation } from './pdf-conversation.js';
 import { connectDB, getDB } from "./config/db.js";
 import { MongoDocumentStore } from './storage/mongo-document-store.js';
 import { planSpreadsheetQuestion, answerSheetQuestion, resolveWorksheetScope } from './exact-spreadsheet.js';
@@ -289,10 +290,7 @@ const geminiUsage = {
 if (geminiUsage.day !== getUsageDay()) geminiUsage.dailyRequests = 0;
 const analysisCache = new Map(Object.entries(readJsonFile(CACHE_PATH, {})).filter(([, entry]) => entry.expiresAt > Date.now()));
 const analysisInFlight = new Map();
-const SUMMARY_DIRECT_LIMIT = 18000;
 const SUMMARY_CHUNK_SIZE = 6000;
-const SUMMARY_CHUNKS_PER_REQUEST = 2;
-const MAX_CONTEXT_CHUNKS = 6;
 const MAX_GEMINI_CONCURRENCY = 1;
 let activeGeminiRequests = 0;
 let lastGeminiRequestAt = 0;
@@ -358,27 +356,6 @@ function buildSpreadsheetAiContext(sheets, maxChars = 90000, maxRowsPerSheet = 4
     usedChars += (serializedSheets.length > 1 ? 1 : 0) + serialized.length;
   }
   return { text: `[${serializedSheets.join(",")}]`, truncated };
-}
-
-function selectRelevantChunks(chunks, question, limit = MAX_CONTEXT_CHUNKS) {
-  const terms = question.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) || [];
-  if (!terms.length) return chunks.slice(0, limit);
-  const ranked = chunks.map((text, index) => {
-    const lower = text.toLowerCase();
-    const score = terms.reduce((count, term) => count + (lower.includes(term) ? 1 : 0), 0);
-    return { text, index, score };
-  }).sort((a, b) => b.score - a.score || a.index - b.index);
-  if (ranked[0]?.score === 0) {
-    const count = Math.min(limit, chunks.length);
-    return Array.from({ length: count }, (_, i) => chunks[Math.floor(i * (chunks.length - 1) / Math.max(1, count - 1))]);
-  }
-  return ranked
-    .sort((a, b) => b.score - a.score || a.index - b.index)
-    .slice(0, limit).sort((a, b) => a.index - b.index).map(x => x.text);
-}
-
-function isSummaryQuestion(question) {
-  return /\b(summar(y|ize|ise)|overview|main points|key points|important points|executive summary)\b/i.test(question);
 }
 
 function sendSse(res, event, data) {
@@ -547,7 +524,10 @@ async function receiveFile(req, res) {
       const extractionWarning = potentiallyScanned
         ? "This PDF appears to be scanned or has too little selectable text. OCR may be required for document analysis."
         : null;
-      record = { ...common, kind: "pdf", chunks, textLength: extractedCharacters, pageCount, nonEmptyPages, potentiallyScanned, extractionStatus, extractionWarning };
+      const metadata = await parser.getInfo().catch(() => null);
+      const author = metadata?.info?.Author;
+      record = { ...common, kind: "pdf", chunks, textLength: extractedCharacters, pageCount, nonEmptyPages, potentiallyScanned, extractionStatus, extractionWarning,
+        ...(typeof author === 'string' && author.trim() ? { pdfAuthor: author.trim().slice(0, 120) } : {}) };
       response = { ...common, kind: "pdf", pageCount, preview: text.slice(0, 24000), previewTruncated: text.length > 24000, textLength: extractedCharacters, nonEmptyPages, potentiallyScanned, extractionStatus, extractionWarning };
       console.info("PDF extraction completed:", { documentId: fileId, pageCount, extractedCharacters, nonEmptyPages, extractionStatus });
       } catch (error) {
@@ -905,14 +885,15 @@ async function askGemini(prompt, {
       maxOutputTokens,
       ...(responseMimeType ? { responseMimeType } : {})
     }
-  }, { abortSignal, stage });
+  }, { abortSignal, stage,
+    onAttempt: chat?.pdfTrace ? model => {
+      chat.pdfTrace.geminiInvoked = true;
+      chat.pdfTrace.model = model;
+    } : undefined,
+    onFallback: chat?.pdfTrace ? reason => { chat.pdfTrace.fallbackReason = reason; } : undefined
+  });
   if (modelTracker) modelTracker.model = response.model;
   return response.text;
-}
-
-async function summarizePdfParts(parts, options) {
-  const prompt = `Summarize each page-numbered excerpt below in at most 70 words. Preserve key claims, names, dates, figures, caveats, and page references. Label each excerpt in the summary. Do not add information.\n\n${parts.map(part => `EXCERPT ${part.number}\n${part.text}`).join("\n\n")}`;
-  return askGemini(prompt, { ...options, stage: "chunk-summarization", maxOutputTokens: 512 });
 }
 
 function buildAnswerPrompt(doc, question, context) {
@@ -951,13 +932,15 @@ async function calculateSpreadsheetPlan(doc, plan, signal) {
   return results;
 }
 
-async function identifyWorksheetRoles(sheet, chat, signal, wanted) {
+async function identifyWorksheetRoles(sheet, chat, signal, wanted, { localOnly = false } = {}) {
   const columns = worksheetColumns(sheet);
+  const local = resolveWorksheetRoles(columns, chat.question, null, wanted);
+  const unresolved = wanted.filter(role => !local.resolved[role] && !local.ambiguous[role]);
   let response;
-  if (GEMINI_API_KEY && columns.some(column => column.examples.length)) {
+  if (!localOnly && unresolved.length && GEMINI_API_KEY && columns.some(column => column.examples.length)) {
     try {
-      response = await askGemini(worksheetRolePrompt(sheet, columns, wanted), {
-        chat, abortSignal: signal, stage: "worksheet-role-resolution", responseMimeType: "application/json", maxOutputTokens: 420
+      response = await askGemini(worksheetRolePrompt(sheet, columns, unresolved), {
+        chat: { ...chat, history: [] }, abortSignal: signal, stage: "worksheet-role-resolution", responseMimeType: "application/json", maxOutputTokens: 240
       });
     } catch (error) {
       if (error.geminiBlocked) throw error;
@@ -980,12 +963,12 @@ async function worksheetGroup(doc, sheet, column, signal) {
 async function professionalWorksheetBrief(doc, scope, local, chat, signal) {
   const report = chat.intent === "report";
   const briefs = [];
-  const details = [];
   const models = [];
+  let fallbackReason = null;
   const sheets = doc.sheets.filter(sheet => scope.sheetNames.includes(sheet.name) && (sheet.rowCount ?? sheet.analytics?.rowCount ?? sheet.rows.length) > 0);
   for (const sheet of sheets.slice(0, 3)) {
     const profile = sheet.analytics || analyzeDataset(sheet);
-    const { resolved, ambiguous } = await identifyWorksheetRoles(sheet, chat, signal, ['manager', 'status', 'team']);
+    const { resolved, ambiguous } = await identifyWorksheetRoles(sheet, chat, signal, ['manager', 'status', 'team'], { localOnly: true });
     const groups = {};
     for (const [role, column] of Object.entries(resolved)) {
       if (signal.aborted) break;
@@ -1019,38 +1002,48 @@ async function professionalWorksheetBrief(doc, scope, local, chat, signal) {
     const evidence = worksheetBriefEvidence(sheet, profile, groups, completion,
       Object.values(groups)[0]?.result?.references || metrics[0]?.references || local?.references?.filter(ref => ref.worksheet === sheet.name), metrics);
     const modelTracker = {};
-    let selection;
+    let generated;
     if (GEMINI_API_KEY && !signal.aborted) {
-      const relevantColumns = [...new Set([...Object.values(resolved), ...sheet.columns.filter(name => /^(?:project(?: name)?|title|description)$/i.test(name.trim()))])];
-      const records = (sheet.preview || sheet.rows || []).slice(0, 6).map(row => Object.fromEntries(
-        relevantColumns.map(name => [name, String(row[name] ?? '').slice(0, 100)])));
       try {
-        selection = await askGemini(worksheetBriefPrompt(evidence, records, report), {
-          chat, abortSignal: signal, stage: "worksheet-brief", responseMimeType: "application/json", maxOutputTokens: 550, modelTracker
+        generated = await askGemini(worksheetBriefPrompt(evidence, report, chat.question), {
+          chat: { ...chat, history: [] }, abortSignal: signal, stage: "worksheet-brief", maxOutputTokens: report ? 1200 : 750, modelTracker
         });
       } catch (error) {
         if (error.geminiBlocked) throw error;
+        fallbackReason = geminiFailurePayload(error).code;
       }
     }
     const gaps = Object.values(ambiguous).flat();
     const limitation = gaps.length ? `A breakdown was omitted because these columns are equally plausible: ${gaps.join(', ')}.`
       : report && evidence.domain === 'project tracking' && completion == null
         ? 'The available statuses do not establish a completion rate.' : '';
-    const rendered = renderWorksheetBrief(evidence, selection, report, limitation);
-    if (rendered.usedModel && modelTracker.model) models.push(modelTracker.model);
-    briefs.push(`${sheets.length > 1 ? `### ${sheet.name}\n\n` : ''}${rendered.answer}`);
-    details.push(evidence.supportingDetails);
+    const localRendered = renderWorksheetBrief(evidence, null, report, limitation);
+    let answer = localRendered.answer;
+    let usedModel = false;
+    if (generated?.trim()) {
+      const repaired = repairSpreadsheetFigures(generated, JSON.stringify(evidence));
+      const reportSections = !report || (/executive summary/i.test(generated) && /findings|insights/i.test(generated) && /recommendations?/i.test(generated));
+      const markdownResponse = !/^\s*\{/.test(generated);
+      if (repaired.answer && !repaired.removed && reportSections && markdownResponse && verifiedSpreadsheetFigures(generated, JSON.stringify(evidence))) {
+        answer = generated.trim();
+        usedModel = true;
+        models.push(modelTracker.model);
+      } else fallbackReason = 'SPREADSHEET_REPORT_VERIFICATION_FAILED';
+    }
+    console.info(JSON.stringify({ event: 'spreadsheet.brief', responseType: usedModel ? 'gemini-generated' : 'local-fallback',
+      requestedModel: aiConfig.primaryModel, actualModel: usedModel ? modelTracker.model : null, fallbackReason: usedModel ? null : fallbackReason,
+      worksheet: sheet.name, intent: chat.intent }));
+    briefs.push(`${sheets.length > 1 ? `### ${sheet.name}\n\n` : ''}${answer}`);
   }
   if (sheets.length > 3) briefs.push('This overview covers the first three nonempty worksheets in scope. Select another worksheet for its breakdown.');
   const source = !models.length ? "local-spreadsheet" : isFallbackModel(models.at(-1)) ? "gemini-fallback" : "gemini-primary";
-  return { ...local, answer: briefs.join('\n\n') || 'There are no records in the selected worksheet.', source, cached: false,
-    supportingDetails: details.join('\n\n') };
+  return { ...local, answer: briefs.join('\n\n') || 'There are no records in the selected worksheet.', source, cached: false };
 }
 
 async function rewriteAnswer(previous, chat, abortSignal, directive) {
   if (!previous) return { answer: "Which answer would you like me to revise?", source: "local", clarification: true };
   if (previous.length > 8000) return { answer: "Which section of the previous answer would you like me to revise?", source: "local", clarification: true };
-  const protectedAnswer = protectAnswer(previous);
+  const protectedAnswer = protectAnswer(previous, { preserveEntities: chat.documentKind === 'spreadsheet' });
   const modelTracker = {};
   const target = requestedLanguage(chat.question);
   const rewriteInstruction = target
@@ -1062,25 +1055,125 @@ async function rewriteAnswer(previous, chat, abortSignal, directive) {
       { abortSignal, chat: { ...chat, history: [] }, stage: "answer-rewrite", maxOutputTokens: 1800, modelTracker, systemInstruction: rewriteInstruction }
     );
     const answer = protectedAnswer.restore(response);
-    const tamilLetters = answer?.match(/\p{Script=Tamil}/gu)?.length || 0;
-    const latinLetters = answer?.match(/\p{Script=Latin}/gu)?.length || 0;
-    if (answer && (target !== 'Tamil' || tamilLetters > latinLetters)) {
+    if (answer && (target !== 'Tamil' || completeTamilTranslation(answer))) {
       return { answer, source: isFallbackModel(modelTracker.model) ? "gemini-fallback" : "gemini-primary" };
     }
   } catch (error) {
+    if (chat.pdfTrace) chat.pdfTrace.failureReason = geminiFailurePayload(error).code;
     abortSignal.throwIfAborted();
     if (error.geminiBlocked) throw error;
   }
-  const limitation = chat.language === 'Tamil' ? 'தகவல்களை மாற்றாமல் பதிலைத் திருத்த முடியவில்லை. முந்தைய பதில் கீழே உள்ளது.'
+  const limitation = chat.language === 'Tamil' ? 'Tamil translation failed; here is the original answer.'
     : chat.language === 'Tanglish' ? 'Facts maarama answer-ai rewrite panna mudiyala. Original answer keezhe irukku.'
     : 'I couldn’t revise the answer while preserving its facts. Here’s the original.';
   return { answer: `${limitation}\n\n${previous}`, source: "local", retryable: true };
 }
 
-async function analyzeDocument({ doc, question, history, selectedSheet, conversationContext, previousReply, previousDetails, savedConversation }, onProgress, deadline) {
+function logPdfRoute(trace, responseType, failureReason = null) {
+  console.info(JSON.stringify({ event: 'pdf.chat', ...trace, failureReason: failureReason || trace.failureReason || null, responseType }));
+}
+
+async function analyzePdfConversation(doc, question, chat, onProgress, signal) {
+  const classification = classifyPdfQuestion(question);
+  const intent = ['author', 'extract', 'calculation', 'comparison', 'division-performance', 'information-gaps', 'stated-recommendations', 'topics', 'overview']
+    .includes(classification.intent) ? classification.intent
+    : ['follow-up', 'summary', 'report'].includes(chat.intent) ? chat.intent
+      : classification.intent === 'challenges' ? 'challenges' : classification.category;
+  const trace = { intent, handler: 'gemini-pdf-conversation', geminiInvoked: false, model: null, fallbackReason: null };
+  const finish = (answer, responseType, options = {}) => {
+    logPdfRoute(trace, responseType);
+    return { answer, source: 'local-pdf', cached: false, ...options };
+  };
+  if (intent === 'author') {
+    trace.handler = 'verified-pdf-author';
+    const author = verifiedPdfAuthor(doc);
+    return finish(author ? `The author is **${author.name}**.${author.page ? `\n\n**Source:** Page ${author.page}` : author.source === 'metadata' ? '\n\n**Source:** PDF author metadata' : ''}`
+      : doc.extractionStatus === 'ocr-required' ? 'The PDF metadata does not name an author. The scanned text would need OCR before I could check for a byline.'
+      : 'The PDF does not name an author in the available text or author metadata.', 'author-answer');
+  }
+  if (doc.extractionStatus === 'ocr-required') {
+    trace.handler = 'pdf-extraction-check';
+    return finish(localLimitation(doc), 'ocr-required');
+  }
+  if (/\b(how many pages|page count|number of pages)\b/i.test(question)) {
+    trace.handler = 'verified-pdf-page-count';
+    return finish(`This PDF has ${doc.pageCount} pages.`, 'exact-answer');
+  }
+  const verified = classification.category === 'factual' || classification.category === 'comparison'
+    ? answerVerifiedPdfQuestion(doc, question) : null;
+  if (verified && !(intent === 'division-performance' && /recommend|suggest|why|improve/i.test(question))) {
+    trace.handler = 'verified-pdf-table-or-stated-fact';
+    return finish(verified, 'exact-answer');
+  }
+  if (intent === 'calculation') {
+    trace.handler = 'pdf-calculation-check';
+    return finish('Which PDF table and metric should I use? I can verify figures stated in the PDF. For new calculations, upload the source spreadsheet.', 'calculation-clarification', { clarification: true });
+  }
+  const overview = ['topics', 'overview', 'report', 'summary'].includes(intent);
+  const lookup = intent === 'follow-up' ? contextQuery(question, chat.history) : question;
+  const evidence = pdfConversationEvidence(doc, question, lookup, overview);
+  trace.evidenceMode = evidence.mode;
+  if (!evidence.passages.length) {
+    trace.handler = 'pdf-extraction-check';
+    return finish('The PDF has no extracted text for that page or section.', 'no-extracted-evidence');
+  }
+  const key = crypto.createHash('sha256').update(JSON.stringify([
+    'pdf-conversation-v1', doc.ownerHash, doc.contentHash || doc.fileId, question, chat.history, chat.language,
+    PRIMARY_GEMINI_MODEL, aiConfig.fallbackEnabled ? FALLBACK_GEMINI_MODEL : null
+  ])).digest('hex');
+  const cached = analysisCache.get(key);
+  if (cached?.expiresAt > Date.now()) {
+    trace.handler = 'pdf-conversation-cache';
+    trace.model = cached.model || null;
+    logPdfRoute(trace, 'cached-answer');
+    return { answer: cached.answer, source: cached.source, cached: true };
+  }
+  onProgress(overview ? 'Preparing document summary' : 'Reviewing document evidence');
+  let failure;
+  try {
+    const modelTracker = {};
+    const prompt = pdfConversationPrompt(question, intent, evidence);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const repair = attempt ? '\n\nThe first draft could not be verified. Return valid JSON, include exact source anchors, omit uncertain claims and all unstated numbers, and use unnumbered headings and bullets.' : '';
+      const draft = await askGemini(prompt + repair, {
+        abortSignal: signal, stage: attempt ? 'pdf-conversation-repair' : 'pdf-conversation', modelTracker, chat: { ...chat, pdfTrace: trace },
+        responseMimeType: 'application/json', maxOutputTokens: overview ? 1700 : 1100
+      });
+      const result = validatePdfConversation(draft, evidence, intent);
+      if (result.answer) {
+        const source = isFallbackModel(modelTracker.model) ? 'gemini-fallback' : 'gemini-primary';
+        saveAnalysisCache(key, result.answer, source, modelTracker.model);
+        trace.failureReason = null;
+        logPdfRoute(trace, result.responseType);
+        return { answer: result.answer, source, cached: false };
+      }
+      trace.failureReason = result.reason;
+      trace.repairReason ||= result.reason;
+    }
+  } catch (error) {
+    const provider = geminiFailurePayload(error);
+    trace.failureReason = provider.code;
+    trace.providerStatus = provider.status;
+    if (signal.aborted || error.geminiBlocked) {
+      logPdfRoute(trace, signal.aborted ? 'cancelled-or-timed-out' : 'safety-block');
+      throw error;
+    }
+    failure = provider;
+  }
+  trace.handler = 'verified-pdf-fallback';
+  trace.fallbackReason ||= trace.failureReason;
+  const local = intent === 'information-gaps' ? missingInformationSuggestions(doc) : null;
+  const answer = local || readablePdfFallback(evidence, intent, lookup);
+  const notice = failure?.error || 'I could not verify the generated answer against the PDF. Here is what the document supports.';
+  return finish(`${answer}\n\n${notice}`, 'readable-fallback', {
+    retryable: true, analysisUnavailable: true, ...(failure ? { providerError: { status: failure.status, message: failure.error } } : {})
+  });
+}
+
+async function analyzeDocument({ doc, question, history, selectedSheet, conversationContext, previousReply, previousDetails }, onProgress, deadline) {
   const abortSignal = deadline.signal;
   abortSignal.throwIfAborted();
-  const intent = conversationIntent(question);
+  const intent = conversationIntent(question, { documentKind: doc?.kind });
   const guessed = interpretLanguage(question, history);
   const previousPreference = history.findLast(message => message.role === "user" && requestedLanguage(message.text));
   const language = requestedLanguage(question) || (guessed === 'auto' && previousPreference ? requestedLanguage(previousPreference.text) : guessed);
@@ -1090,18 +1183,32 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
       return !(userTurn?.role === 'user' && conversationIntent(userTurn.text) === 'social');
     })
     : history;
-  const chat = { question, history: relevantHistory, language, intent };
+  const chat = { question, history: relevantHistory, language, intent, documentKind: doc?.kind };
   if (intent === "rewrite") {
     onProgress("Revising the previous answer");
+    const hasUnverifiedNumberNote = doc?.kind === 'spreadsheet' && /\n\nI omitted a numerical detail that I could not verify against the workbook\.?\s*$/i.test(previousReply || '');
+    const rewritePrevious = hasUnverifiedNumberNote
+      ? previousReply.replace(/\n\nI omitted a numerical detail that I could not verify against the workbook\.?\s*$/i, '')
+      : previousReply;
     const compact = doc?.kind === 'spreadsheet' && /\b(?:short\w*|brief\w*|concise)\b/i.test(question)
-      ? compactWorksheetReport(previousReply || '') : null;
-    const result = await rewriteAnswer(previousReply, chat, abortSignal, language === 'auto'
+      ? compactWorksheetReport(rewritePrevious || '') : null;
+    const trace = doc?.kind === 'pdf' ? { intent: 'rewrite', handler: 'pdf-answer-rewrite', geminiInvoked: false, model: null, fallbackReason: null } : null;
+    const result = await rewriteAnswer(rewritePrevious, trace ? { ...chat, pdfTrace: trace } : chat, abortSignal, language === 'auto'
       ? "Apply the user's requested edit to the previous answer."
       : `Apply the requested edit and write the answer in ${language}.`);
-    if (compact && (result.retryable || result.answer.length >= compact.length)) {
+    if (hasUnverifiedNumberNote) result.answer = `${result.answer}\n\n${spreadsheetVerificationNote(language)}`;
+    if (trace) {
+      if (result.retryable) trace.fallbackReason ||= trace.failureReason || 'rewrite-verification-failed';
+      logPdfRoute(trace, result.clarification ? 'clarification' : result.retryable ? 'previous-answer-retained' : 'gemini-rewrite');
+    }
+    if (compact && (result.retryable || result.answer.length >= rewritePrevious.length * 0.8)) {
+      console.info(JSON.stringify({ event: 'spreadsheet.rewrite', responseType: 'local-compaction', intent: 'shorten',
+        reason: result.retryable ? 'gemini-rewrite-failed' : 'rewrite-not-concise' }));
       return { answer: compact, source: 'local-spreadsheet', supportingDetails: previousDetails,
         ...(conversationContext ? { queryContext: conversationContext } : {}) };
     }
+    if (doc?.kind === 'spreadsheet') console.info(JSON.stringify({ event: 'spreadsheet.rewrite',
+      responseType: result.source?.startsWith('gemini-') ? 'gemini-generated' : 'local-fallback', intent: 'rewrite' }));
     return { ...result, supportingDetails: previousDetails, ...(conversationContext ? { queryContext: conversationContext } : {}) };
   }
   if (!doc || intent === "social") {
@@ -1111,11 +1218,12 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
     const answer = await askGemini(prompt, { abortSignal, stage: "conversation", chat, modelTracker });
     return { answer, source: isFallbackModel(modelTracker.model) ? "gemini-fallback" : "gemini-primary" };
   }
+  if (doc.kind === 'pdf') return analyzePdfConversation(doc, normalizePdfQuestion(question), chat, onProgress, abortSignal);
   const calculationHistory = history.filter(message => message.role !== "user" || conversationIntent(message.text) !== "rewrite");
   const context = contextualQuestion(doc, question, selectedSheet, calculationHistory);
   if (context.clarification) return context.clarification;
   selectedSheet = context.selectedSheet;
-  const normalizedQuestion = (doc.kind === "pdf" ? normalizePdfQuestion(context.question) : context.question).trim().replace(/\s+/g, " ");
+  const normalizedQuestion = context.question.trim().replace(/\s+/g, " ");
   chat.lookupQuestion = intent === "follow-up" ? contextQuery(normalizedQuestion, history) : normalizedQuestion;
   let localSummary;
   if(doc.kind==='spreadsheet'){
@@ -1253,23 +1361,6 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
     if (localSummary) return localSummary;
     doc={...doc,chatScope:replyScope,sheets:doc.sheets.filter(sheet=>replyScope.sheetNames.includes(sheet.name))};
   }
-  if(doc.kind==='pdf'&&/\b(how many pages|page count|number of pages)\b/i.test(normalizedQuestion))return {answer:`This PDF has ${doc.pageCount} pages.`,source:'local-pdf',cached:false};
-  let localFailureReason = null;
-  const localAnswer = doc.kind === "pdf"
-    ? answerPdfLocally(doc, normalizedQuestion, { onDiagnostic: info => { localFailureReason = info.failureReason; } })
-    : null;
-  if (localAnswer && !(savedConversation && GEMINI_API_KEY && (intent === "summary" || intent === "follow-up" || intent === "report")) &&
-    !(doc.kind==='pdf' && classifyPdfQuestion(normalizedQuestion).intent==='division-performance' && /recommend|suggest|why|improve/i.test(normalizedQuestion))) {
-    const source = doc.kind === "pdf" ? "local-pdf" : "local-spreadsheet";
-    onProgress("Completed", { source });
-    return { answer: localAnswer, source, cached: false };
-  }
-  if(doc.kind==='pdf'&&classifyPdfQuestion(normalizedQuestion).category==='calculation')return {answer:'Please identify the PDF table, metric, formula, units and verified page range to calculate. A stated total can be looked up, but new calculations require verified structured data; upload its XLSX or CSV source for exact arithmetic. No numerical result has been inferred.',source:'local-pdf',clarification:true,cached:false};
-  if (doc.kind === "pdf" && (doc.extractionStatus === "ocr-required" || localFailureReason === "insufficient-extracted-text-ocr-required")) {
-    const answer = localLimitation(doc, localFailureReason);
-    onProgress("Completed", { source: "local-pdf", reason: localFailureReason });
-    return { answer, source: "local-pdf", cached: false, retryable: false };
-  }
   const sheetKey = doc.kind === "spreadsheet" ? buildCompactSheetContext(doc.sheets, doc.chatScope?.workbookWide ? '' : normalizedQuestion).sheetKey : "document";
   const cacheKey = crypto.createHash("sha256").update(JSON.stringify({
     ownerHash: doc.ownerHash,
@@ -1315,19 +1406,13 @@ async function performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProg
   try {
     return await performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal, chat);
   } catch (error) {
-    const pdfUnavailable=doc.kind==='pdf'&&(error.geminiNotConfigured||[401,403,404,408,429,500,502,503,504].includes(getHttpStatus(error))||!getHttpStatus(error)||error.geminiGroundingFailed);
-    if (!isDailyGeminiQuotaError(error)&&!error.appBudgetExceeded&&!pdfUnavailable&&!error.geminiGroundingFailed) throw error;
-    let localFailureReason = null;
-    const answer = doc.kind === "pdf"
-      ? answerPdfLocally(doc, normalizedQuestion, { forceSummary: true, onDiagnostic: info => { localFailureReason = info.failureReason; } })
-      : error.geminiGroundingFailed ? null : answerLocally(doc.sheets, normalizedQuestion);
-    const source = doc.kind === "pdf" ? "local-pdf" : "local-spreadsheet";
-    const suggestions=doc.kind==='pdf'&&classifyPdfQuestion(normalizedQuestion).intent==='information-gaps'?missingInformationSuggestions(doc):null;
+    if (!isDailyGeminiQuotaError(error) && !error.appBudgetExceeded && !error.geminiGroundingFailed) throw error;
+    const answer = error.geminiGroundingFailed ? null : answerLocally(doc.sheets, normalizedQuestion);
+    const source = "local-spreadsheet";
     const providerMessage = error.geminiGroundingFailed ? "An additional explanation could not be verified against the document." : userFacingGeminiError(error);
-    const message = `${answer || suggestions || localLimitation(doc, localFailureReason)}\n\n${providerMessage}`;
-    onProgress("Completed", { source, reason:pdfUnavailable?'gemini-analysis-unavailable':'gemini-daily-limit' });
-    const deterministicFailure = doc.kind === "pdf" && (doc.extractionStatus === "ocr-required" || /insufficient-extracted-text|requested-page-has-no-extracted-text/.test(localFailureReason || ""));
-    return { answer: message, source, cached: false, retryable: !answer && !deterministicFailure,analysisUnavailable:pdfUnavailable||Boolean(suggestions), providerError:{status:getHttpStatus(error),message:providerMessage} };
+    onProgress("Completed", { source, reason: 'gemini-daily-limit' });
+    return { answer: `${answer || localLimitation(doc)}\n\n${providerMessage}`, source, cached: false,
+      retryable: !answer, analysisUnavailable: false, providerError: { status: getHttpStatus(error), message: providerMessage } };
   }
 }
 
@@ -1336,90 +1421,45 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
   const modelTracker = { model: null };
   onProgress("Analysing document");
   let answer;
-  const pdfOverview = doc.kind === "pdf" && (isSummaryQuestion(normalizedQuestion) || ['summary','report'].includes(chat.intent));
-  if (pdfOverview && doc.textLength > SUMMARY_DIRECT_LIMIT) {
-    const chunks = doc.chunks;
-    const batchCount = Math.ceil(chunks.length / SUMMARY_CHUNKS_PER_REQUEST);
-    const summaries = new Array(batchCount);
-    let nextIndex = 0;
-    let stopped = false;
-    const worker = async () => {
-      while (!stopped && nextIndex < batchCount) {
-        const index = nextIndex++;
-        const batch = chunks.slice(index * SUMMARY_CHUNKS_PER_REQUEST, (index + 1) * SUMMARY_CHUNKS_PER_REQUEST);
-        onProgress("Generating summary", { completedChunks: index, totalChunks: batchCount });
-        const parts = batch.map((text, offset) => ({ number: index * SUMMARY_CHUNKS_PER_REQUEST + offset + 1, text }));
-        try {
-          summaries[index] = await summarizePdfParts(parts, {
-            abortSignal, onProgress, chunkNumber: index + 1, totalChunks: batchCount, modelTracker
-          });
-        }
-        catch (error) { stopped = true; throw error; }
-        onProgress("Generating summary", { completedChunks: index + 1, totalChunks: batchCount });
-      }
-    };
-    await Promise.all(Array.from({ length: Math.min(MAX_GEMINI_CONCURRENCY, batchCount) }, worker));
-    let summaryParts = summaries.map((summary, index) => `Summary group ${index + 1}: ${summary}`);
-    while (summaryParts.length > 1 && summaryParts.join("\n\n").length > 16000) {
-      const compacted = new Array(Math.ceil(summaryParts.length / 8));
-      let compactIndex = 0;
-      const compactWorker = async () => {
-        while (compactIndex < compacted.length) {
-          const index = compactIndex++;
-          const group = summaryParts.slice(index * 8, (index + 1) * 8);
-          compacted[index] = await askGemini(
-            `Condense these excerpt summaries into a concise factual summary. Keep important names, figures, dates, page references and caveats. Do not add facts.\n\n${group.join("\n\n")}`,
-            { abortSignal, onProgress, stage: "summary-compaction", chunkNumber: index + 1, totalChunks: compacted.length, maxOutputTokens: 512, modelTracker }
-          );
-        }
-      };
-      onProgress("Combining section summaries", { totalGroups: compacted.length });
-      await Promise.all(Array.from({ length: Math.min(MAX_GEMINI_CONCURRENCY, compacted.length) }, compactWorker));
-      summaryParts = compacted;
-    }
-    const combined = summaryParts.join("\n\n");
-    onProgress("Generating summary", { final: true });
-    answer = await askGemini(
-      `Create a clear, concise overall summary of this document from the excerpt summaries below. Combine repeated points, retain important names, dates, figures and caveats, and do not introduce facts that are not stated.\n\n${combined}`,
-      { abortSignal, stage: "final-synthesis", maxOutputTokens: 1024, modelTracker, chat }
-    );
-  } else if (doc.kind === "pdf") {
-    if (pdfOverview) onProgress("Generating summary");
-    const structured = !pdfOverview;
-    const grounded = structured ? pdfAnalysisPrompt(doc, normalizedQuestion, { lookupQuestion: chat.lookupQuestion, conversational: chat.intent === "follow-up" }) : null;
-    const context = pdfOverview ? doc.chunks.join("\n\n").slice(0, SUMMARY_DIRECT_LIMIT) : "";
-    answer = await askGemini(grounded?.prompt||buildAnswerPrompt(doc, normalizedQuestion, context), {
-      abortSignal, stage: pdfOverview ? "direct-pdf-summary" : "pdf-question", modelTracker, chat,
-      ...(structured?{responseMimeType:'application/json'}:{})
-    });
-    if(structured){answer=formatPdfAnalysis(answer,grounded.evidence,{factsOnly:chat.intent !== 'follow-up' && classifyPdfQuestion(normalizedQuestion).category==='factual'});if(!answer)throw Object.assign(new Error('PDF analysis did not pass source grounding checks.'),{geminiGroundingFailed:true});}
-  } else {
-    const { context: compactContext } = buildCompactSheetContext(doc.sheets, doc.chatScope?.workbookWide ? '' : chat.lookupQuestion);
-    const sheets = doc.sheets.map(sheet => `${sheet.name}: ${sheet.rowCount ?? sheet.rows.length} rows`).join(", ");
-    const context = `Spreadsheet ${doc.name}; ${sheets}. The complete sheets were summarized locally; compact column statistics and up to 30 relevant rows follow.\n${compactContext}${chat.verifiedResult ? `\nVerified calculation for the preceding question:\n${chat.verifiedResult}` : ''}`;
-    const structured = /\b(comprehensive analysis|recommendations?|key insights|trends and anomalies|full analysis)\b/i.test(normalizedQuestion);
-    const prompt = structured ? buildStructuredSpreadsheetPrompt(doc, normalizedQuestion, context) : buildAnswerPrompt(doc, normalizedQuestion, context);
-    answer = await askGemini(
-      prompt,
-      { abortSignal, stage: "spreadsheet-question", maxOutputTokens: structured ? 900 : 600, modelTracker, chat, ...(structured ? { responseMimeType: "application/json" } : {}) }
-    );
-    if (structured) answer = formatStructuredSpreadsheetAnswer(answer);
-    if (!answer || !verifiedSpreadsheetFigures(answer, context) ||
-      /\[(?:Page\s+\d+|extracted text;\s*page unverified)\]|\bpage references? (?:are )?(?:unavailable|unverified)\b/i.test(answer)) {
-      throw Object.assign(new Error("Spreadsheet analysis included an unverified figure."), { geminiGroundingFailed: true });
-    }
+  const { context: compactContext } = buildCompactSheetContext(doc.sheets, doc.chatScope?.workbookWide ? '' : chat.lookupQuestion);
+  const sheets = doc.sheets.map(sheet => `${sheet.name}: ${sheet.rowCount ?? sheet.rows.length} rows`).join(", ");
+  const context = `Spreadsheet ${doc.name}; ${sheets}. The complete sheets were summarized locally; compact column statistics and up to 30 relevant rows follow.\n${compactContext}${chat.verifiedResult ? `\nVerified calculation for the preceding question:\n${chat.verifiedResult}` : ''}`;
+  const structured = /\b(comprehensive analysis|recommendations?|key insights|trends and anomalies|full analysis)\b/i.test(normalizedQuestion);
+  const prompt = structured ? buildStructuredSpreadsheetPrompt(doc, normalizedQuestion, context) : buildAnswerPrompt(doc, normalizedQuestion, context);
+  answer = await askGemini(
+    prompt,
+    { abortSignal, stage: "spreadsheet-question", maxOutputTokens: structured ? 900 : 600, modelTracker, chat, ...(structured ? { responseMimeType: "application/json" } : {}) }
+  );
+  if (structured) answer = formatStructuredSpreadsheetAnswer(answer);
+  if (!answer) {
+    throw Object.assign(new Error("Spreadsheet analysis did not return an answer."), { geminiGroundingFailed: true });
   }
-  if(doc.kind==='pdf'&&!pdfAnswerUsesKnownFigures(answer,doc))throw Object.assign(new Error('PDF response contains unsupported figures or page references.'),{geminiGroundingFailed:true});
-  if(doc.kind==='pdf'&&classifyPdfQuestion(normalizedQuestion).intent==='division-performance')answer = `${answerVerifiedPdfQuestion(doc,normalizedQuestion)}\n\n${answer}`;
+  const repaired = repairSpreadsheetFigures(answer, context);
+  if (!repaired.answer) throw Object.assign(new Error("Spreadsheet analysis contained no verifiable claims."), { geminiGroundingFailed: true });
+  answer = repaired.answer + (repaired.removed ? `\n\n${spreadsheetVerificationNote('English')}` : "");
+  if (!verifiedSpreadsheetFigures(answer, context) ||
+    /\[(?:Page\s+\d+|extracted text;\s*page unverified)\]|\bpage references? (?:are )?(?:unavailable|unverified)\b/i.test(answer)) {
+    throw Object.assign(new Error("Spreadsheet analysis included an unverified figure."), { geminiGroundingFailed: true });
+  }
   const source = isFallbackModel(modelTracker.model) ? "gemini-fallback" : "gemini-primary";
-  analysisCache.set(cacheKey, { answer, source, expiresAt: Date.now() + CACHE_TTL_MS });
+  saveAnalysisCache(cacheKey, answer, source, modelTracker.model);
+  onProgress("Completed");
+  return { answer, source, cached: false };
+}
+
+function spreadsheetVerificationNote(language) {
+  if (language === 'Tamil') return 'பணிப்புத்தகத்துடன் சரிபார்க்க முடியாத எண்ணியல் விவரத்தை நான் நீக்கியுள்ளேன்.';
+  if (language === 'Tanglish') return 'Workbook-la verify panna mudiyatha number detail-ai neekkivitten.';
+  return 'I omitted a numerical detail that I could not verify against the workbook.';
+}
+
+function saveAnalysisCache(cacheKey, answer, source, model) {
+  analysisCache.set(cacheKey, { answer, source, model, expiresAt: Date.now() + CACHE_TTL_MS });
   if (analysisCache.size > 250) {
     for (const [key, value] of analysisCache) if (value.expiresAt <= Date.now()) analysisCache.delete(key);
     while (analysisCache.size > 250) analysisCache.delete(analysisCache.keys().next().value);
   }
   writeJsonFile(CACHE_PATH, Object.fromEntries(analysisCache));
-  onProgress("Completed");
-  return { answer, source, cached: false };
 }
 
 async function validateQuestionRequest(req, res) {
@@ -1455,7 +1495,7 @@ async function validateQuestionRequest(req, res) {
     message.role === "assistant" && worksheets.has(message.queryContext?.worksheet) &&
     Array.isArray(message.queryContext.filters));
   return { doc, question: question.trim(), selectedSheet, history, previousReply: previousAnswer?.text, previousDetails: previousAnswer?.supportingDetails,
-    savedConversation: Boolean(selectedConversation), conversationContext: priorAnswer?.queryContext };
+    conversationContext: priorAnswer?.queryContext };
 }
 
 app.post(["/api/ai/ask", "/api/ask"], async (req, res) => {

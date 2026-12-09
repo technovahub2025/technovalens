@@ -5,16 +5,37 @@ const terms=value=>normalize(value).split(' ').filter(word=>word.length>1&&!stop
 const citation=page=>page?` [Page ${page}]`:' [extracted text; page unverified]';
 export function classifyPdfQuestion(question){
   const q=normalizePdfQuestion(question);
+  if (/\b(?:who (?:is|was) (?:the )?(?:author|writer)|who (?:wrote|authored|prepared)|(?:author|byline) of (?:this|the))\b/i.test(q)) return {category:'factual',intent:'author',complex:false};
+  if (/\b(?:verbatim|exact (?:wording|quote|quotation)|quote (?:the|from|this)|raw (?:text|extract)|extract the text|transcribe)\b/i.test(q)) return {category:'factual',intent:'extract',complex:false};
   if(/\b(missing|information gaps?|not (?:included|covered)|additional (?:information|data)|what.{0,15}lacks?)\b/i.test(q))return {category:'recommendations',intent:'information-gaps',complex:true};
   if(/\brecommendations?\b/i.test(q)&&/\b(report|document|stated|provide|given|list|actual)\b/i.test(q)&&!/\b(your|you|would|suggest|should|additional)\b/i.test(q))return {category:'factual',intent:'stated-recommendations',complex:false};
   if(/\bdivision\b/i.test(q)&&/\b(performance|results?|compare|comparison|versus|vs|doing|strongest|weakest|explain|about|recommend|suggest|why|improve)\b/i.test(q))return {category:"comparison",intent:"division-performance",complex:true};
   if(/\b(recommend|recommendations|suggest|should|better decisions)\b|\bhow.{0,25}improve\b/i.test(q))return {category:'recommendations',intent:'recommendations',complex:true};
-  if(/\b(calculate|compute|sum|average|median|ratio|percentage change|difference between|increased? by|growth rate)\b/i.test(q))return {category:'calculation',intent:'calculation',complex:false};
-  if(/\b(compare|comparison|versus|vs)\b/i.test(q))return {category:'comparison',intent:'comparison',complex:true};
-  if(/\b(topics?|subjects?)\b/i.test(q))return {category:'summary',intent:'summary',complex:false};
+  if(/\b(calculate|compute|sum|average|median|ratio|percentage change|increased? by|growth rate)\b/i.test(q) ||
+    /\b(?:difference|gap)\b.*\b(?:revenue|profit|costs?|counts?|amounts?|percent(?:age)?|price|margin|figures?)\b/i.test(q))return {category:'calculation',intent:'calculation',complex:false};
+  if(/\b(compare|comparison|versus|vs|differs? from|different from|difference between|how (?:does|do) .+ differ)\b/i.test(q))return {category:'comparison',intent:'comparison',complex:true};
+  if(/\b(?:topics?|subjects?|themes?|(?:main|important|key|major|primary) findings?|what does (?:this|the) (?:document|pdf|report) (?:discuss|cover))\b/i.test(q))return {category:'summary',intent:'topics',complex:false};
+  if(/\bwhat is (?:this|the) (?:document|pdf|report) about\b/i.test(q))return {category:'summary',intent:'overview',complex:false};
+  if(/\b(?:challenges|obstacles|difficulties|pain points)\b/i.test(q))return {category:'interpretation',intent:'challenges',complex:true};
   if(/\b(interpret|reason|why|implications?|assess|evaluate|forecast|opportunities|risks?|strategic|competitive|predict|explain)\b/i.test(q))return {category:'interpretation',intent:'interpretation',complex:true};
   if(/\b(summar(?:y|ize|ise)|overview|topics?|key points?|main points?|important points?|highlights?|conclusions?|takeaways?)\b/i.test(q))return {category:'summary',intent:'summary',complex:false};
   return {category:'factual',intent:'lookup',complex:false};
+}
+
+export function verifiedPdfAuthor(doc) {
+  const safeName = value => typeof value === 'string' && /\p{L}/u.test(value) &&
+    !/[\r\n]|^(?:unknown|anonymous|unspecified|n\/a|none|not available)$/i.test(value.trim()) && value.trim().length <= 120 ? value.trim() : null;
+  for (const page of pdfPages(doc)) {
+    const lines = page.text.split('\n');
+    for (const [index, line] of lines.entries()) {
+      const match = line.match(/^(?:author\s*:|written by\s+|authored by\s+)(.+)$/i) ||
+        (page.page === 1 && index > 0 && index < 5 && line.match(/^by\s+(.+)$/i));
+      const name = safeName(match?.[1]);
+      if (name) return { name, page: page.page, source: 'byline' };
+    }
+  }
+  const name = safeName(doc.pdfAuthor);
+  return name ? { name, source: 'metadata' } : null;
 }
 export function pdfPages(doc){
   const pages=new Map();

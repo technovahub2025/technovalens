@@ -8,7 +8,9 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import ExcelJS from "exceljs";
+import { isSocialQuestion, repairSpreadsheetFigures, verifiedSpreadsheetFigures } from "../chat-context.js";
 import { renderWorksheetBrief, resolveWorksheetRoles } from "../worksheet-conversation.js";
+import { completeTamilTranslation, conversationIntent, protectAnswer, requestedLanguage } from "../conversation-response.js";
 
 const fetch = (url, init = {}) => globalThis.fetch(url, { ...init, headers: { 'X-Workspace-Token': '1'.repeat(64), ...init.headers } });
 const backendDir = path.resolve(import.meta.dirname, "..");
@@ -81,7 +83,7 @@ const providerServer = createServer(async (req, res) => {
         status: columns.find(column => column.name === 'Status')?.id
       } });
     } else if (mock.lastPrompt.startsWith("WORKSHEET_BRIEF_COMPOSITION")) {
-      professional = JSON.stringify({ breakdowns: ['manager', 'fictitious-total', 'status'], findings: ['open-work'], recommendations: ['review-open'] });
+      professional = "### Executive summary\nThe Projects worksheet tracks verified project information. Project records: **3**.\n\n### Findings\n| Status | Records |\n| --- | ---: |\n| Pending | 2 |\n| Complete | 1 |\n\n### Recommendations\nReview pending projects with their owners and confirm next steps.";
     } else if (mock.lastPrompt.startsWith("GENERAL_CONVERSATION")) professional = "Hi! How can I help you today? I can help you understand your uploaded documents.";
     else if (mock.lastPrompt.startsWith("VERIFIED_ANSWER_REWRITE")) {
       const original = JSON.parse(mock.lastPrompt.match(/^ANSWER:\n(.+)$/m)[1]);
@@ -94,12 +96,12 @@ const providerServer = createServer(async (req, res) => {
         const [headline, ...references] = original.split("\n\n");
         professional = `| Result |\n| --- |\n| ${headline} |\n\n${references.join("\n\n")}`;
       } else professional = original;
-    } else if (/summari[sz]e the PDF/i.test(current)) {
-      professional = "### Overview\nThe operations review describes a shorter intake process. Staff consolidated intake and assigned responsibility to one team.\n\nSource: Page 1.";
-    } else if (current === "Tell me more" && mock.lastPrompt.startsWith("PDF_GROUNDED_ANALYSIS")) {
+    } else if ((/summari[sz]e the PDF/i.test(current) || current === "Tell me more") && mock.lastPrompt.startsWith("PDF_CONVERSATIONAL_ANSWER")) {
       professional = JSON.stringify({
-        sourceFacts: [{ quote: "Staff consolidated intake and assigned responsibility to one team.", page: 1 }],
-        response: "The review attributes the operational change to a shared intake process. It does not establish how much each change contributed."
+        citations: [{ quote: "Staff consolidated intake and assigned responsibility to one team.", page: 1 }],
+        status: "answered",
+        answer: current === "Tell me more" ? "The review describes a shared intake process. It does not establish how much each change contributed."
+          : "### Overview\nThe operations review describes a shorter intake process. Staff consolidated intake and assigned responsibility to one team."
       });
     } else if (current === "What is the marketing budget?") {
       professional = "The Projects worksheet does not provide a marketing budget.";
@@ -107,11 +109,20 @@ const providerServer = createServer(async (req, res) => {
       professional = "I’ll continue from the previous finding about project ownership.";
     }
   }
+  let pdfResponse;
+  if (mock.lastPrompt.startsWith("PDF_CONVERSATIONAL_ANSWER")) {
+    const passage = mock.lastPrompt.match(/^\[Page (\d+|unverified)\]\n([^\n]+)(?:\n([^\n]+))?/m);
+    const quote = passage?.[2]?.trim() || '';
+    const citations = quote.length >= 12 ? [{ page: passage[1] === 'unverified' ? null : Number(passage[1]), quote }] : [];
+    const answer = /Question:.*\binformation is missing\b/i.test(mock.lastPrompt)
+      ? "### Analytical suggestions (not facts stated by the document)\nConsider measuring customer retention, product profitability, marketing ROI, regional sales, cash flow and future forecasts."
+      : "The source describes the reported performance and the issues the reader should consider.";
+    pdfResponse = JSON.stringify({ answer, status: citations.length ? 'answered' : 'unavailable', citations });
+  }
   const generatedText = professional || (mock.mode === "fabricated-figure" ? "Projected revenue is 999999 units."
     : mock.lastPrompt.includes('GENERAL_CONVERSATION') && languageInstruction.includes('in Tamil') ? "வணக்கம்! உங்களுக்கு எப்படி உதவலாம்?"
     : mock.lastPrompt.includes('GENERAL_CONVERSATION') && languageInstruction.includes('in Tanglish') ? "Vanakkam! Enna help venum?"
-    : mock.lastPrompt.includes('PDF_GROUNDED_ANALYSIS')
-    ? JSON.stringify({sourceFacts:[],analysis:['Assess capacity and operating costs alongside the reported business performance.'],analyticalSuggestions:['Consider measuring customer retention, product profitability, marketing ROI, regional sales, cash flow and future forecasts.']})
+    : pdfResponse ? pdfResponse
     : mock.lastMime === "application/json"
     ? JSON.stringify({ summary: "Regional revenues differ.", keyInsights: ["North leads."], trends: [], anomalies: [], recommendations: ["Review the regional mix."] })
     : "The regional data shows two distinct revenue levels.");
@@ -120,6 +131,17 @@ const providerServer = createServer(async (req, res) => {
     usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 12, totalTokenCount: 132 }
   }));
   finish();
+});
+
+test("gratitude is social and unsupported spreadsheet numbers are removed without losing verified prose", () => {
+  assert.equal(isSocialQuestion("Thank you for your help."), true);
+  assert.equal(isSocialQuestion("Thanks so much for your time"), true);
+  const context = "The workbook has 5 project records. Mani manages 3 projects and Kani manages 2 projects.";
+  const repaired = repairSpreadsheetFigures("The workbook has 5 records. Mani manages 3 projects. The completion rate is 40%. The team should review the remaining work.", context);
+  assert.equal(repaired.removed, 1);
+  assert.match(repaired.answer, /5 records[\s\S]*3 projects[\s\S]*review the remaining work/);
+  assert.doesNotMatch(repaired.answer, /40%/);
+  assert.equal(verifiedSpreadsheetFigures(repaired.answer, context), true);
 });
 
 async function freePort() {
@@ -305,7 +327,7 @@ test("Excel API caching, single-flight, 429/503 fallback, local answers and pers
     const pdfSummary = await (await ask(running.base, pdf.fileId, "Assess the competitive threats to this company over the next five years.")).json();
     assert.equal(pdfSummary.source, "gemini-primary");
     assert.equal(mock.lastApiKey, "test-only-key", "Gemini receives the trimmed API key");
-    assert.match(pdfSummary.answer, /Analysis \(inferences, not statements from the report\)/);
+    assert.match(pdfSummary.answer, /reported performance[\s\S]*Source:.*Page 1/);
     let expectedProviderCalls = 1;
     const costRows = [["Type", "Revenue"], ...Array.from({ length: 100 }, (_, index) => [`ArchiveOnlyRecord${index}`, index])];
     const first = await uploadWorkbook(running.base, [["North", 125], ["South", 90]], [["Costs", costRows]], "https://www.technovahub.in");
@@ -460,7 +482,7 @@ test("application daily budget blocks provider calls but local analytics continu
   }
 });
 
-test("local PDF summaries, key points, page retrieval, quota recovery, and Excel calculations", { timeout: 60000 }, async () => {
+test("readable PDF fallback, page retrieval, quota recovery, and Excel calculations", { timeout: 60000 }, async () => {
   providerServer.listen(0, "127.0.0.1");
   await once(providerServer, "listening");
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "technovalens-local-ai-"));
@@ -494,12 +516,12 @@ test("local PDF summaries, key points, page retrieval, quota recovery, and Excel
 
     const summary = await (await ask(running.base, pdf.fileId, "Summarise this report.")).json();
     assert.equal(summary.source, "local-pdf");
-    assert.match(summary.answer, /Extractive summary/);
+    assert.match(summary.answer, /Document outline/);
     assert.match(summary.answer, /Page \d+/);
 
     const keyPoints = await (await ask(running.base, pdf.fileId, "What are the key points?")).json();
     assert.equal(keyPoints.source, "local-pdf");
-    assert.match(keyPoints.answer, /Key points extracted/);
+    assert.match(keyPoints.answer, /Document outline/);
     assert.match(keyPoints.answer, /Page \d+/);
 
     const persistedPreview = (await (await fetch(`${running.base}/api/files/${pdf.fileId}`)).json()).preview;
@@ -508,19 +530,21 @@ test("local PDF summaries, key points, page retrieval, quota recovery, and Excel
     assert.ok(reportPage, "page-numbered PDF text should persist for the report section");
     const pageAnswer = await (await ask(running.base, pdf.fileId, `What does the report say about revenue on page ${reportPage}?`)).json();
     assert.equal(pageAnswer.source, "local-pdf");
-    assert.match(pageAnswer.answer, new RegExp(`revenue growth of 42 percent.*Page ${reportPage}`, "i"));
+    assert.match(pageAnswer.answer, new RegExp(`reliable explanation.*Page ${reportPage}`, "is"));
+    assert.doesNotMatch(pageAnswer.answer, /Project Cedar reported revenue growth/);
 
     const conclusion = await (await ask(running.base, pdf.fileId, "What are the main conclusions?")).json();
     assert.equal(conclusion.source, "local-pdf");
-    assert.match(conclusion.answer, /concludes that regional expansion/i);
+    assert.match(conclusion.answer, /Document outline[\s\S]*CONCLUSION[\s\S]*Page \d+/i);
+    assert.doesNotMatch(conclusion.answer, /The report concludes that regional expansion/);
     const sectionAnswer = await (await ask(running.base, pdf.fileId, "What does the Financial Performance section say?")).json();
     assert.equal(sectionAnswer.source, "local-pdf");
-    assert.match(sectionAnswer.answer, /Financial Performance.*Page \d+/i);
-    assert.match(sectionAnswer.answer, /revenue growth/i);
-    const datesNames = await (await ask(running.base, pdf.fileId, "What important dates and names are in the document?")).json();
+    assert.match(sectionAnswer.answer, /reliable explanation.*Page \d+/is);
+    assert.doesNotMatch(sectionAnswer.answer, /Project Cedar reported revenue growth/);
+    const datesNames = await (await ask(running.base, pdf.fileId, "When did Project Cedar report revenue growth?")).json();
     assert.equal(datesNames.source, "local-pdf");
-    assert.match(datesNames.answer, /March 2025/);
-    assert.match(datesNames.answer, /Project Cedar/);
+    assert.match(datesNames.answer, /reliable explanation.*Page \d+/is);
+    assert.doesNotMatch(datesNames.answer, /March 2025/);
 
     const unknown = await (await ask(running.base, pdf.fileId, "Develop a detailed geopolitical forecast for the next decade.")).json();
     assert.equal(unknown.source, "local-pdf");
@@ -565,7 +589,8 @@ test("local PDF summaries, key points, page retrieval, quota recovery, and Excel
     savedDocument.extractionWarning = null;
     await writeFile(savedDocumentPath, JSON.stringify(savedDocument), "utf8");
     const retriedWithPersistedText = await (await ask(running.base, pdf.fileId, unresolvedQuestion)).json();
-    assert.match(retriedWithPersistedText.answer, /regulatory policy changes.*Page 1/i, "same fileId and question must analyze the latest persisted PDF text");
+    assert.match(retriedWithPersistedText.answer, /reliable explanation.*Page 1/is, "updated evidence should retain a verified page reference");
+    assert.doesNotMatch(retriedWithPersistedText.answer, /Future regulatory policy changes will take effect/);
     assert.equal((await (await fetch(`${running.base}/api/files/${pdf.fileId}`)).json()).fileId, pdf.fileId);
   } finally {
     if (running) await stopBackend(running.child);
@@ -663,7 +688,7 @@ test("documents and conversation messages persist across backend restart and rem
     const restoredPdfChat = await (await fetch(`${running.base}/api/conversations/${pdf.conversationId}`)).json();
     assert.equal(restoredPdfChat.messages.length, 10);
     assert.match(restoredPdfChat.messages[0].text, /What revenue and profit facts/);
-    assert.equal(restoredPdfChat.messages[1].source, "local-pdf");
+    assert.equal(restoredPdfChat.messages[1].source, "gemini-primary");
     assert.equal(restoredPdfChat.messages.at(-1).source, "gemini-primary");
     assert.equal((await ask(running.base, pdf.fileId, "What page one reports about North revenue?")).status, 200);
     assert.equal((await ask(running.base, workbook.fileId, "What is the total Revenue?")).status, 200);
@@ -719,7 +744,7 @@ test('actual sample PDF lookup, missing-information analysis, provider failures 
     assert.equal(mock.calls,before,'verified table and recommendations lookups make no provider requests');
     const question='What information is missing from this report?';
     const analysis=await (await ask(running.base,pdf.fileId,question)).json();assert.equal(analysis.source,'gemini-primary');assert.match(analysis.answer,/Analytical suggestions \(not facts stated/);assert.match(analysis.answer,/retention.*profitability.*marketing ROI.*regional sales.*cash flow.*forecasts/);
-    assert.match(mock.lastPrompt,/PDF_GROUNDED_ANALYSIS/);assert.match(mock.lastPrompt,/Page 1/);assert.doesNotMatch(analysis.answer,/delivered a positive Quarter/);
+    assert.match(mock.lastPrompt,/PDF_CONVERSATIONAL_ANSWER/);assert.match(mock.lastPrompt,/Page 1/);assert.doesNotMatch(analysis.answer,/delivered a positive Quarter/);
     for(const [index,mode] of ['401','429daily','429rate','503','504'].entries()){
       mock.mode=mode;const unavailable=await (await ask(running.base,pdf.fileId,`${question} Focus request ${index}.`)).json();assert.equal(unavailable.source,'local-pdf');assert.equal(unavailable.analysisUnavailable,true);assert.equal(unavailable.providerError.status,mode==='429daily'||mode==='429rate'?429:Number(mode));if(mode!=='429daily')assert.doesNotMatch(unavailable.answer,/daily|quota.*exhausted/i);assert.match(unavailable.answer,/Gemini (authentication failed|project quota is exhausted|is temporarily unavailable|timed out|is rate-limited)/);assert.match(unavailable.answer,/Analytical suggestions/);assert.doesNotMatch(unavailable.answer,/delivered a positive Quarter/);
       const verified=await (await ask(running.base,pdf.fileId,'How many total orders were recorded during Q2?')).json();assert.match(verified.answer,/930.*Page 1/);
@@ -729,7 +754,7 @@ test('actual sample PDF lookup, missing-information analysis, provider failures 
   }finally{if(running)await stopBackend(running.child);await new Promise(resolve=>providerServer.close(resolve));await rm(dataDir,{recursive:true,force:true});}
 });
 
-test("PDF primary/fallback generation, quota routing, chunking, recovery and Excel answers", { timeout: 120000 }, async () => {
+test("PDF primary/fallback generation, quota routing, bounded retrieval, recovery and Excel answers", { timeout: 120000 }, async () => {
   providerServer.listen(0, "127.0.0.1");
   await once(providerServer, "listening");
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "technovalens-fallback-"));
@@ -786,8 +811,9 @@ test("PDF primary/fallback generation, quota routing, chunking, recovery and Exc
     const beforeChunkedSummary = mock.calls;
     const longSummary = await ask(running.base, largePdf.fileId, "Summarise the large report with page references.");
     assert.equal(longSummary.status, 200);
-    assert.ok(mock.calls - beforeChunkedSummary >= 3, "large PDF should be summarized in chunks and a final synthesis request");
-    assert.match(mock.lastPrompt, /Summary group/);
+    assert.equal(mock.calls - beforeChunkedSummary, 1, "one conversational request uses bounded passages");
+    assert.match(mock.lastPrompt, /Evidence coverage: relevant-sections/);
+    assert.ok(mock.lastPrompt.length < 22000, "the large document is bounded before generation");
 
     mock.mode = "503";
     const failedQuestion = "Assess the report's long term strategic implications after both providers are unavailable.";
@@ -942,6 +968,16 @@ test("semantic role ties require clarification and invalid report selections lea
   assert.doesNotMatch(brief.answer, /six|made-up/);
 });
 
+test('complete Tamil verification rejects an English report with a Tamil preface and recognizes full Tamil', () => {
+  assert.equal(completeTamilTranslation('மொழிபெயர்ப்பு கீழே உள்ளது.\n\nThe report recommends reviewing all pending projects with their owners.'), false);
+  assert.equal(completeTamilTranslation('முன்னுரிமை திட்டங்களை மேலாளர்கள் மதிப்பாய்வு செய்து அடுத்த நடவடிக்கைகளை உறுதிப்படுத்த வேண்டும்.'), true);
+  assert.equal(conversationIntent('Now explain the same report in simple English'), 'rewrite');
+  assert.equal(requestedLanguage('Now explain the same report in simple English'), 'English');
+  const names = protectAnswer('PM workload: Mani: 3, Kani: 2; source row 6.', { preserveEntities: true });
+  assert.doesNotMatch(names.masked, /Mani|Kani|\p{Nd}/u);
+  assert.equal(names.restore(names.masked), 'PM workload: Mani: 3, Kani: 2; source row 6.');
+});
+
 test("professional conversations use real Excel and PDF documents with guarded model presentation", { timeout: 45000 }, async () => {
   providerServer.listen(0, "127.0.0.1");
   await once(providerServer, "listening");
@@ -983,11 +1019,14 @@ test("professional conversations use real Excel and PDF documents with guarded m
     assert.doesNotMatch(mock.lastPrompt, /How can I help you today/);
     const projectReport = await turn(file, "Give me a project status report.", "Projects");
     assert.match(projectReport.answer, /### Executive summary[\s\S]*\| Pending \| 2 \|[\s\S]*### Recommendations/);
+    assert.equal(projectReport.source, 'gemini-primary');
+    assert.match(mock.lastPrompt, /Verified worksheet facts/);
+    assert.doesNotMatch(mock.lastPrompt, /Earlier conversation/);
     assert.doesNotMatch(projectReport.answer, /fictitious-total/);
     assert.doesNotMatch(projectReport.answer, /please specify|page unverified/i);
     const shorterReport = await turn(file, "Make it shorter and more professional.", "Projects");
     assert.ok(shorterReport.answer.length < projectReport.answer.length);
-    assert.match(shorterReport.answer, /Pending \*\*2\*\*/);
+    assert.match(shorterReport.answer, /Pending[^\n]*2/);
     const ranking = await turn(file, "Who manages the most projects?", "Projects");
     assert.match(ranking.answer, /Asha.*most projects.*\*\*2\*\*/);
     assert.equal(ranking.queryContext.filters[0].value, "Asha");
@@ -1030,7 +1069,8 @@ test("professional conversations use real Excel and PDF documents with guarded m
     assert.match(pdfSummary.answer, /shorter intake process.*Page 1/s);
     assert.equal(pdfSummary.source, "gemini-primary");
     const pdfFollowUp = await turn(pdf, "Tell me more");
-    assert.match(pdfFollowUp.answer, /shared intake process.*Staff consolidated intake.*\[Page 1\]/s);
+    assert.match(pdfFollowUp.answer, /shared intake process.*Source:.*Page 1/s);
+    assert.doesNotMatch(pdfFollowUp.answer, /Staff consolidated intake/, "source anchors are not dumped into the answer");
     assert.match(mock.lastPrompt, /Earlier conversation/);
     assert.doesNotMatch(mock.lastPrompt, /Asha|Projects worksheet/);
   } finally {
