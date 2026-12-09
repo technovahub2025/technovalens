@@ -6,8 +6,10 @@ const explicitLanguage = /^(?:(?:please|can you|could you)\s+)?(?:(?:translate|r
 export function conversationIntent(question) {
   const text = question.trim().replace(/^(?:please|could you|can you)\s+/i, '');
   if (isSocialQuestion(text)) return 'social';
+  if (/^(?:make|keep) (?:it|that|the (?:report|summary|answer))\s+(?:short\w*|brief\w*|concise|simpl\w*|(?:more\s+)?professional)(?:\s*(?:,|and)\s*(?:short\w*|brief\w*|concise|simpl\w*|(?:more\s+)?professional))*[.!?]*$/iu.test(text)) return 'rewrite';
   if (explicitLanguage.test(text) || /^(?:translate (?:it|that|this|the (?:last|previous) (?:answer|response))|(?:make|keep) (?:it|that) (?:short\w*|brief\w*|simpl\w*|more detailed)|(?:show|put|format|present) (?:it|that|them|the results?) (?:as|in|into) (?:a )?table|(?:shorten|simplify|rephrase) (?:it|that|the (?:last|previous) (?:answer|response))|(?:shorter|more concise|less detail|(?:a )?table (?:format )?please))[.!?]*$/iu.test(text)) return 'rewrite';
   if (/\b(?:sum[m]?ari[sz]e|summary|overview|highlights|key findings)\b|\bkey points\b|சுருக்கம்|\bsurukkam\b/iu.test(text) && !/\b(?:order id|row count|how many|where\s+[^=]+=)/i.test(text)) return 'summary';
+  if (/\b(?:what (?:this|the) (?:excel (?:file|workbook)|spreadsheet|worksheet|workbook|sheet) is about|what is (?:this|the) (?:excel (?:file|workbook)|spreadsheet|worksheet|workbook|sheet) about)\b/i.test(text)) return 'summary';
   if (/\b(?:prepare|create|write|give|generate|produce|draft|provide)\b.*\b(?:a |the )?(?:\w+ )?report\b|^(?:business|operations|management|performance|project|detailed|executive) report\b/i.test(text)) return 'report';
   if (followUp.test(text) || /\b(?:his|her|their)\s+(?:pending\s+|active\s+|completed\s+)?(?:projects?|work|orders?)\b/i.test(text)) return 'follow-up';
   if (/^(?:compare|comparison|explain|interpret|assess|evaluate|recommend|discuss|describe)\b/i.test(text) && !/\b(?:compare|comparison)\b.*\b(?:total|average|count|minimum|maximum)\b/i.test(text)) return 'analysis';
@@ -55,14 +57,12 @@ export function contextQuery(question, history) {
     .filter(Boolean).join(' ').replace(/\[Page \d+\]/gi, '').slice(0, 1800);
 }
 
-const managerColumn = /^(?:assigned to|(?:project )?manager(?: name)?|project lead|(?:project )?owner|person responsible|responsible person)$/i;
-export function projectRankingQuestion(question, sheet) {
-  if (!/\b(?:who|which (?:person|manager|owner))\b.*\b(?:most|highest number of)\s+projects?\b/i.test(question)) return null;
-  const columns = sheet.columns.filter(column => managerColumn.test(column.trim()));
-  return columns.length === 1 ? { column: columns[0], question: `count rows by ${columns[0]}` } : {};
-}
+export const isProjectRanking = question => /\b(?:who|which (?:person|manager|owner))\b.*\b(?:most|highest number of)\s+projects?\b/i.test(question);
 
 export function recentEntity(conversationContext) {
-  const matches = conversationContext?.filters?.filter(filter => filter?.operator === '=' && managerColumn.test(filter.column)) || [];
+  const legacy = conversationContext?.columns?.[0];
+  const column = conversationContext?.entityColumn ||
+    (/^(?:pm|(?:project )?manager(?: name)?|project lead|owner|responsible person|assigned to)$/i.test(legacy?.trim()) ? legacy : null);
+  const matches = conversationContext?.filters?.filter(filter => filter?.operator === '=' && filter.column === column) || [];
   return matches.length === 1 ? matches[0] : undefined;
 }

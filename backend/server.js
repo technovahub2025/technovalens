@@ -10,7 +10,8 @@ import { pipeline } from 'node:stream/promises';
 import { FileConversationStore } from "./storage/file-conversation-store.js";
 import { AI_REQUEST_TIMEOUT_MS, aiDeadline, createGeminiClient, createGeminiRouter, geminiConfig, untilAborted } from "./gemini-router.js";
 import { assistantInstruction, compactHistory, contextualQuestion, interpretLanguage, localizeCalculation, verifiedSpreadsheetFigures } from "./chat-context.js";
-import { contextQuery, conversationIntent, projectRankingQuestion, protectAnswer, recentEntity, requestedLanguage } from "./conversation-response.js";
+import { contextQuery, conversationIntent, isProjectRanking, protectAnswer, recentEntity, requestedLanguage } from "./conversation-response.js";
+import { compactWorksheetReport, completeStatuses, openStatuses, presentEntityRecords, renderWorksheetBrief, reportMetrics, resolveWorksheetRoles, worksheetBriefEvidence, worksheetBriefPrompt, worksheetColumns, worksheetRolePrompt } from "./worksheet-conversation.js";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import fs from "fs";
@@ -152,7 +153,7 @@ let conversationStore;
 let durableDocuments;
 const CACHE_PATH = path.join(DATA_DIR, "analysis-cache.json");
 const USAGE_PATH = path.join(DATA_DIR, "gemini-usage.json");
-const PROMPT_VERSION = "conversational-analysis-v2";
+const PROMPT_VERSION = "verified-worksheet-brief-v3";
 const CACHE_TTL_MS = Math.max(60_000, Number(process.env.ANALYSIS_CACHE_TTL_MS) || 24 * 60 * 60 * 1000);
 const requestedDailyBudget = Number.parseInt(process.env.GEMINI_DAILY_BUDGET, 10);
 const DAILY_GEMINI_BUDGET = Number.isInteger(requestedDailyBudget) ? Math.max(0, requestedDailyBudget) : 15;
@@ -751,9 +752,18 @@ app.post("/api/conversations/:id/messages", async (req, res) => {
 
     const requestedSheet = req.body.selectedSheet;
     const selectedSheet = role==='user' && document?.sheets?.some(sheet=>sheet.name===requestedSheet) ? requestedSheet : null;
+    const context = req.body.queryContext;
+    const contextSheet = role === 'assistant' && document?.sheets?.find(sheet => sheet.name === context?.worksheet);
+    const queryContext = contextSheet && Array.isArray(context?.filters) ? {
+      ...context,
+      entityColumn: contextSheet.columns.includes(context.entityColumn) ? context.entityColumn : undefined,
+      workflowStatus: contextSheet.columns.includes(context.workflowStatus) ? context.workflowStatus : undefined
+    } : undefined;
+    const supportingDetails = role === 'assistant' && typeof req.body.supportingDetails === 'string'
+      ? req.body.supportingDetails.trim().slice(0, 8000) : undefined;
     const message = await conversationStore.append(
       req.params.id,
-      { ...req.body, role, text: text.trim(), selectedSheet },req.ownerHash
+      { ...req.body, role, text: text.trim(), selectedSheet, queryContext, supportingDetails },req.ownerHash
     );
 
     if (!message) {
@@ -941,6 +951,102 @@ async function calculateSpreadsheetPlan(doc, plan, signal) {
   return results;
 }
 
+async function identifyWorksheetRoles(sheet, chat, signal, wanted) {
+  const columns = worksheetColumns(sheet);
+  let response;
+  if (GEMINI_API_KEY && columns.some(column => column.examples.length)) {
+    try {
+      response = await askGemini(worksheetRolePrompt(sheet, columns, wanted), {
+        chat, abortSignal: signal, stage: "worksheet-role-resolution", responseMimeType: "application/json", maxOutputTokens: 420
+      });
+    } catch (error) {
+      if (error.geminiBlocked) throw error;
+    }
+  }
+  return resolveWorksheetRoles(columns, chat.question, response, wanted);
+}
+
+const sourceDetails = answer => answer.split(/\n\n(?=Source:)/).at(1);
+
+async function worksheetGroup(doc, sheet, column, signal) {
+  const [result] = await calculateSpreadsheetPlan(doc, {
+    operation: 'count', question: 'Count records', group: column, sheetNames: [sheet.name]
+  }, signal);
+  if (result.calculation?.groupColumn !== column || !Array.isArray(result.calculation.data)) return null;
+  const data = result.calculation.data.slice().sort((a, b) => b.value - a.value || a.name.localeCompare(b.name));
+  return { column, data, result };
+}
+
+async function professionalWorksheetBrief(doc, scope, local, chat, signal) {
+  const report = chat.intent === "report";
+  const briefs = [];
+  const details = [];
+  const models = [];
+  const sheets = doc.sheets.filter(sheet => scope.sheetNames.includes(sheet.name) && (sheet.rowCount ?? sheet.analytics?.rowCount ?? sheet.rows.length) > 0);
+  for (const sheet of sheets.slice(0, 3)) {
+    const profile = sheet.analytics || analyzeDataset(sheet);
+    const { resolved, ambiguous } = await identifyWorksheetRoles(sheet, chat, signal, ['manager', 'status', 'team']);
+    const groups = {};
+    for (const [role, column] of Object.entries(resolved)) {
+      if (signal.aborted) break;
+      const group = await worksheetGroup(doc, sheet, column, signal);
+      if (group) groups[role] = group;
+    }
+    if (!Object.keys(groups).length && profile.charts?.bar?.data?.length > 1) {
+      const category = sheet.columns.find(column => profile.charts.bar.title === `Records by ${column}`);
+      if (category) groups.category = { column: category, data: profile.charts.bar.data.map(item => ({ name: item.name, value: item.count })) };
+    }
+    let completion;
+    const completed = completeStatuses(groups.status?.data || []);
+    if (!signal.aborted && completed.length && completed.length <= 12) {
+      const [rate] = await calculateSpreadsheetPlan(doc, {
+        operation: 'row-percentage', question: 'Percentage of matching records', sheetNames: [sheet.name],
+        filters: completed.map((item, group) => ({ column: groups.status.column, operator: '=', value: item.name.trim(), group }))
+      }, signal);
+      completion = rate.calculation?.value;
+    }
+    const metrics = [];
+    const estimates = report || GEMINI_API_KEY || !local ? reportMetrics(profile) : [];
+    for (const estimate of estimates) {
+      if (signal.aborted) break;
+      const { name, average } = estimate;
+      const operation = average ? "average" : "sum";
+      const [result] = await calculateSpreadsheetPlan(doc, {
+        operation, question: `${operation} column "${name}"`, sheetNames: [sheet.name]
+      }, signal);
+      if (Number.isFinite(result.calculation?.value)) metrics.push({ ...estimate, value: result.calculation.value, references: result.references });
+    }
+    const evidence = worksheetBriefEvidence(sheet, profile, groups, completion,
+      Object.values(groups)[0]?.result?.references || metrics[0]?.references || local?.references?.filter(ref => ref.worksheet === sheet.name), metrics);
+    const modelTracker = {};
+    let selection;
+    if (GEMINI_API_KEY && !signal.aborted) {
+      const relevantColumns = [...new Set([...Object.values(resolved), ...sheet.columns.filter(name => /^(?:project(?: name)?|title|description)$/i.test(name.trim()))])];
+      const records = (sheet.preview || sheet.rows || []).slice(0, 6).map(row => Object.fromEntries(
+        relevantColumns.map(name => [name, String(row[name] ?? '').slice(0, 100)])));
+      try {
+        selection = await askGemini(worksheetBriefPrompt(evidence, records, report), {
+          chat, abortSignal: signal, stage: "worksheet-brief", responseMimeType: "application/json", maxOutputTokens: 550, modelTracker
+        });
+      } catch (error) {
+        if (error.geminiBlocked) throw error;
+      }
+    }
+    const gaps = Object.values(ambiguous).flat();
+    const limitation = gaps.length ? `A breakdown was omitted because these columns are equally plausible: ${gaps.join(', ')}.`
+      : report && evidence.domain === 'project tracking' && completion == null
+        ? 'The available statuses do not establish a completion rate.' : '';
+    const rendered = renderWorksheetBrief(evidence, selection, report, limitation);
+    if (rendered.usedModel && modelTracker.model) models.push(modelTracker.model);
+    briefs.push(`${sheets.length > 1 ? `### ${sheet.name}\n\n` : ''}${rendered.answer}`);
+    details.push(evidence.supportingDetails);
+  }
+  if (sheets.length > 3) briefs.push('This overview covers the first three nonempty worksheets in scope. Select another worksheet for its breakdown.');
+  const source = !models.length ? "local-spreadsheet" : isFallbackModel(models.at(-1)) ? "gemini-fallback" : "gemini-primary";
+  return { ...local, answer: briefs.join('\n\n') || 'There are no records in the selected worksheet.', source, cached: false,
+    supportingDetails: details.join('\n\n') };
+}
+
 async function rewriteAnswer(previous, chat, abortSignal, directive) {
   if (!previous) return { answer: "Which answer would you like me to revise?", source: "local", clarification: true };
   if (previous.length > 8000) return { answer: "Which section of the previous answer would you like me to revise?", source: "local", clarification: true };
@@ -971,7 +1077,7 @@ async function rewriteAnswer(previous, chat, abortSignal, directive) {
   return { answer: `${limitation}\n\n${previous}`, source: "local", retryable: true };
 }
 
-async function analyzeDocument({ doc, question, history, selectedSheet, conversationContext, previousReply, savedConversation }, onProgress, deadline) {
+async function analyzeDocument({ doc, question, history, selectedSheet, conversationContext, previousReply, previousDetails, savedConversation }, onProgress, deadline) {
   const abortSignal = deadline.signal;
   abortSignal.throwIfAborted();
   const intent = conversationIntent(question);
@@ -987,10 +1093,16 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
   const chat = { question, history: relevantHistory, language, intent };
   if (intent === "rewrite") {
     onProgress("Revising the previous answer");
+    const compact = doc?.kind === 'spreadsheet' && /\b(?:short\w*|brief\w*|concise)\b/i.test(question)
+      ? compactWorksheetReport(previousReply || '') : null;
     const result = await rewriteAnswer(previousReply, chat, abortSignal, language === 'auto'
       ? "Apply the user's requested edit to the previous answer."
       : `Apply the requested edit and write the answer in ${language}.`);
-    return { ...result, ...(conversationContext ? { queryContext: conversationContext } : {}) };
+    if (compact && (result.retryable || result.answer.length >= compact.length)) {
+      return { answer: compact, source: 'local-spreadsheet', supportingDetails: previousDetails,
+        ...(conversationContext ? { queryContext: conversationContext } : {}) };
+    }
+    return { ...result, supportingDetails: previousDetails, ...(conversationContext ? { queryContext: conversationContext } : {}) };
   }
   if (!doc || intent === "social") {
     onProgress("Preparing an answer");
@@ -1012,17 +1124,23 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
       ? conversationContext?.worksheet || selectedSheet : selectedSheet;
     const scope = resolveWorksheetScope(doc.sheets, normalizedQuestion, continuedSheet);
     const singleSheet = scope.sheetNames?.length === 1 ? doc.sheets.find(sheet => sheet.name === scope.sheetNames[0]) : null;
-    const ranking = projectRankingQuestion(question, singleSheet || { columns: [] });
-    if (ranking) {
-      if (!ranking.column) return { answer: "Which worksheet and column identify the person managing each project?", source: "local-spreadsheet", clarification: true };
-      const [result] = await calculateSpreadsheetPlan(doc, { operation: "count", question: ranking.question, sheetNames: [singleSheet.name] }, abortSignal);
-      if (!result.calculation?.data) return result;
-      const groups = result.calculation.data.filter(group => group.name.trim() && group.name !== "(blank)");
+    if (isProjectRanking(question)) {
+      if (!singleSheet) return { answer: "Which worksheet contains the project manager assignments?", source: "local-spreadsheet", clarification: true };
+      const { resolved, ambiguous } = await identifyWorksheetRoles(singleSheet, chat, abortSignal, ['manager', 'status']);
+      const column = resolved.manager;
+      if (!column) {
+        const answer = ambiguous.manager?.length ? `Which column should I use for project manager: ${ambiguous.manager.map(name => `**${name}**`).join(' or ')}?`
+          : "Which column identifies the project manager?";
+        return { answer, source: "local-spreadsheet", clarification: true };
+      }
+      const grouped = await worksheetGroup(doc, singleSheet, column, abortSignal);
+      if (!grouped) return { answer: `I couldn’t verify the counts by **${column}**.`, source: "local-spreadsheet" };
+      const { result } = grouped;
+      const groups = grouped.data.filter(group => group.name.trim() && group.name !== "(blank)");
       if (!groups.length) return { ...result, answer: `No project manager is recorded in **${singleSheet.name}**.` };
       const highest = groups.reduce((max, item) => Math.max(max, item.value), 0);
       const leaders = groups.filter(item => item.value === highest);
       const names = leaders.map(item => item.name).join(", ");
-      const evidence = result.answer.split("\n\n").slice(1).join("\n\n");
       const alternateIds = singleSheet.columns.filter(name => /^project (?:code|number)$/i.test(name.trim()));
       const identifier = singleSheet.columns.find(name => /^project id$/i.test(name.trim()))
         || (alternateIds.length === 1 ? alternateIds[0] : null)
@@ -1036,8 +1154,10 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
       }
       return {
         ...result, cached: false,
-        answer: `**${names}** ${leaders.length === 1 ? 'has the most' : 'tie for the most'} ${noun} in **${singleSheet.name}** with **${highest}**${leaders.length > 1 ? ' each' : ''}.${noun === 'project records' ? ' The ranking counts worksheet rows.' : ''}\n\n${evidence}`,
-        queryContext: { worksheet: singleSheet.name, filters: leaders.length === 1 ? [{ column: ranking.column, operator: '=', value: names }] : [], columns: [ranking.column] }
+        answer: `**${names}** ${leaders.length === 1 ? 'has the most' : 'tie for the most'} ${noun} in **${singleSheet.name}** with **${highest}**${leaders.length > 1 ? ' each' : ''}.`,
+        supportingDetails: result.answer,
+        queryContext: { worksheet: singleSheet.name, filters: leaders.length === 1 ? [{ column, operator: '=', value: names }] : [], columns: [column],
+          entityColumn: column, workflowStatus: resolved.status }
       };
     }
     const entity = recentEntity(conversationContext);
@@ -1045,23 +1165,29 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
       /\b(?:him|her|his|their|them|this (?:person|manager))\b/i.test(question)) {
       const sheet = doc.sheets.find(item => item.name === conversationContext.worksheet);
       if (sheet?.columns.includes(entity.column)) {
-        const filters = [entity];
+        let filters = [entity];
+        let labels = [];
+        let status = conversationContext.workflowStatus;
         if (/\bpending\b/i.test(question)) {
-          const status = sheet.columns.filter(column => /^(?:project )?(?:status|stage)$/i.test(column.trim()));
-          if (status.length !== 1) return { answer: "Which column identifies whether a project is pending?", source: "local-spreadsheet", clarification: true };
-          filters.push({ column: status[0], operator: '=', value: 'Pending' });
+          if (!sheet.columns.includes(status)) status = (await identifyWorksheetRoles(sheet, chat, abortSignal, ['status'])).resolved.status;
+          if (!status) return { answer: "Which column identifies whether a project is pending?", source: "local-spreadsheet", clarification: true };
+          const statuses = await worksheetGroup(doc, sheet, status, abortSignal);
+          const active = openStatuses(statuses?.data || []);
+          const literalPending = active.filter(item => /^pending$/i.test(item.name.trim()));
+          labels = (literalPending.length ? literalPending : active).slice(0, 6).map(item => item.name.trim());
+          if (!labels.length) return { answer: `I couldn’t identify a pending or open status in **${status}**. Which status should I use?`, source: "local-spreadsheet", clarification: true };
+          filters = labels.flatMap((value, group) => [{ ...entity, group }, { column: status, operator: '=', value, group }]);
         }
-        const columns = sheet.columns.filter(column => /\b(project|status|stage|delivery|deadline|milestone|title|description)\b/i.test(column));
+        const columns = [...new Set([
+          ...sheet.columns.filter(column => /^(?:project(?: name| title| code| id)?|title|delivery|deadline|milestone|description)$/i.test(column.trim())),
+          ...(sheet.columns.includes(status) ? [status] : [])
+        ])].slice(0, 7);
         const [result] = await calculateSpreadsheetPlan(doc, {
           operation: 'list', question: 'List matching records', sheetNames: [sheet.name], filters, contextColumns: columns, contextual: true
         }, abortSignal);
         if (!result.calculation) return result;
-        const scopedAnswer = `**${entity.value}**\n\n${result.answer}`;
-        const presentation = result.calculation.matchedRows && scopedAnswer.length <= 8000
-          ? await rewriteAnswer(scopedAnswer, chat, abortSignal, "Present the verified records for this person. Give a direct answer and use a table if that helps. Keep every reference and distinction supported by these records.")
-          : null;
-        return { ...result, ...(presentation?.source?.startsWith("gemini-") ? presentation : { answer: scopedAnswer }),
-          queryContext: conversationContext, cached: false };
+        return { ...result, answer: presentEntityRecords(entity.value, result, labels), supportingDetails: sourceDetails(result.answer),
+          queryContext: { ...conversationContext, workflowStatus: status }, cached: false };
       }
     }
     const proposed = planSpreadsheetQuestion(doc.sheets,normalizedQuestion,{selectedSheet,context:conversationContext});
@@ -1092,12 +1218,12 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
             }
           } : {})
         };
-        if (plan.operation !== "summary" || !savedConversation || result.clarification) return local;
+        if (plan.operation !== "summary" || intent !== "summary" || result.clarification) return local;
         localSummary = local;
       }
       if (results.length > 1) {
         const combined = {answer:results.map(r=>r.answer).join('\n\n'),source:'local-spreadsheet',references:results.flatMap(r=>r.references||[]),calculations:results.map(r=>r.calculation),clarification:results.some(r=>r.clarification),cached:false};
-        if (plan.operation !== "summary" || !savedConversation || combined.clarification) return combined;
+        if (plan.operation !== "summary" || intent !== "summary" || combined.clarification) return combined;
         localSummary = combined;
       }
     }
@@ -1114,23 +1240,18 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
       }
     }
     let replyScope=resolveWorksheetScope(doc.sheets,normalizedQuestion,intent === 'follow-up' ? continuedSheet : selectedSheet);
-    if(replyScope.answer && !selectedSheet && (intent === "report" || intent === "follow-up")) {
+    if(replyScope.answer && !selectedSheet && (intent === "report" || intent === "follow-up" ||
+      (intent === "summary" && /\b(?:file|workbook)\b/i.test(question)))) {
       replyScope = { sheetNames: doc.sheets.map(sheet => sheet.name), workbookWide: true };
     }
     if(replyScope.answer)return {...replyScope,cached:false};
-    doc={...doc,chatScope:replyScope,sheets:doc.sheets.filter(sheet=>replyScope.sheetNames.includes(sheet.name))};
-    if (localSummary) {
-      const topics = doc.sheets.map(sheet => {
-        const columns = sheet.columns.slice(0, 8).join(', ');
-        const filtered = localSummary.calculation?.filters?.length || localSummary.calculations?.some(item => item?.filters?.length);
-        const finding = !filtered && sheet.analytics?.findings?.find(text => text.includes(' is the largest '));
-        return `**${sheet.name}** covers ${columns}.${finding ? ` ${finding}` : ''}`;
-      });
-      localSummary = { ...localSummary, answer: `${topics.join('\n\n')}\n\n${localSummary.answer}` };
-      chat.verifiedResult = localSummary.answer.slice(0, 4000);
-      chat.localSummary = localSummary;
-      if (!GEMINI_API_KEY) return localSummary;
+    const summaryFiltered = localSummary?.calculation?.filters?.length || localSummary?.calculations?.some(item => item?.filters?.length);
+    if ((intent === "summary" || intent === "report") && !summaryFiltered) {
+      onProgress(intent === "report" ? "Preparing management report" : "Summarising worksheet findings");
+      return professionalWorksheetBrief(doc, replyScope, localSummary, chat, abortSignal);
     }
+    if (localSummary) return localSummary;
+    doc={...doc,chatScope:replyScope,sheets:doc.sheets.filter(sheet=>replyScope.sheetNames.includes(sheet.name))};
   }
   if(doc.kind==='pdf'&&/\b(how many pages|page count|number of pages)\b/i.test(normalizedQuestion))return {answer:`This PDF has ${doc.pageCount} pages.`,source:'local-pdf',cached:false};
   let localFailureReason = null;
@@ -1166,7 +1287,7 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
     geminiUsage.cacheHits++;
     persistUsage();
     onProgress("Completed", { cached: true });
-    return { ...localSummary, answer: cached.answer, source: cached.source || "gemini", cached: true };
+    return { answer: cached.answer, source: cached.source || "gemini", cached: true };
   }
   if (cached) analysisCache.delete(cacheKey);
   geminiUsage.cacheMisses++;
@@ -1182,7 +1303,6 @@ async function analyzeDocument({ doc, question, history, selectedSheet, conversa
   abortSignal.throwIfAborted();
   const shared = aiDeadline(undefined, Math.max(1, deadline.expiresAt - Date.now()));
   const analysisPromise = performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, shared.signal, chat)
-    .then(result => ({ ...localSummary, ...result }))
     .finally(() => {
       shared.close();
       analysisInFlight.delete(cacheKey);
@@ -1195,7 +1315,6 @@ async function performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProg
   try {
     return await performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal, chat);
   } catch (error) {
-    if (chat.localSummary && !error.geminiBlocked) return chat.localSummary;
     const pdfUnavailable=doc.kind==='pdf'&&(error.geminiNotConfigured||[401,403,404,408,429,500,502,503,504].includes(getHttpStatus(error))||!getHttpStatus(error)||error.geminiGroundingFailed);
     if (!isDailyGeminiQuotaError(error)&&!error.appBudgetExceeded&&!pdfUnavailable&&!error.geminiGroundingFailed) throw error;
     let localFailureReason = null;
@@ -1279,9 +1398,7 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
     const sheets = doc.sheets.map(sheet => `${sheet.name}: ${sheet.rowCount ?? sheet.rows.length} rows`).join(", ");
     const context = `Spreadsheet ${doc.name}; ${sheets}. The complete sheets were summarized locally; compact column statistics and up to 30 relevant rows follow.\n${compactContext}${chat.verifiedResult ? `\nVerified calculation for the preceding question:\n${chat.verifiedResult}` : ''}`;
     const structured = /\b(comprehensive analysis|recommendations?|key insights|trends and anomalies|full analysis)\b/i.test(normalizedQuestion);
-    const prompt = chat.localSummary
-      ? `Write a qualitative overview of what this worksheet actually tracks and the strongest patterns supported by the evidence. Describe the contents and findings instead of reciting rows or column counts. Use plain Markdown without numbered lists or numerical values; TechnoVaLens displays the verified figures separately.\n\n${buildAnswerPrompt(doc, normalizedQuestion, context)}`
-      : structured ? buildStructuredSpreadsheetPrompt(doc, normalizedQuestion, context) : buildAnswerPrompt(doc, normalizedQuestion, context);
+    const prompt = structured ? buildStructuredSpreadsheetPrompt(doc, normalizedQuestion, context) : buildAnswerPrompt(doc, normalizedQuestion, context);
     answer = await askGemini(
       prompt,
       { abortSignal, stage: "spreadsheet-question", maxOutputTokens: structured ? 900 : 600, modelTracker, chat, ...(structured ? { responseMimeType: "application/json" } : {}) }
@@ -1291,7 +1408,6 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
       /\[(?:Page\s+\d+|extracted text;\s*page unverified)\]|\bpage references? (?:are )?(?:unavailable|unverified)\b/i.test(answer)) {
       throw Object.assign(new Error("Spreadsheet analysis included an unverified figure."), { geminiGroundingFailed: true });
     }
-    if (chat.localSummary) answer = `${answer}\n\n### Verified worksheet findings\n\n${chat.localSummary.answer}`;
   }
   if(doc.kind==='pdf'&&!pdfAnswerUsesKnownFigures(answer,doc))throw Object.assign(new Error('PDF response contains unsupported figures or page references.'),{geminiGroundingFailed:true});
   if(doc.kind==='pdf'&&classifyPdfQuestion(normalizedQuestion).intent==='division-performance')answer = `${answerVerifiedPdfQuestion(doc,normalizedQuestion)}\n\n${answer}`;
@@ -1332,13 +1448,13 @@ async function validateQuestionRequest(req, res) {
   const beforeQuestion = savedIndex < 0 ? messages.length : savedIndex;
   const history = compactHistory(messages, beforeQuestion);
   const priorMessages = messages.slice(0, beforeQuestion);
-  const previousReply = priorMessages.findLast(message =>
-    message.role === "assistant" && typeof message.text === "string" && !message.retryRequest)?.text;
+  const previousAnswer = priorMessages.findLast(message =>
+    message.role === "assistant" && typeof message.text === "string" && !message.retryRequest);
   const worksheets = new Set(doc?.sheets?.map(sheet => sheet.name));
   const priorAnswer = priorMessages.findLast(message =>
     message.role === "assistant" && worksheets.has(message.queryContext?.worksheet) &&
     Array.isArray(message.queryContext.filters));
-  return { doc, question: question.trim(), selectedSheet, history, previousReply,
+  return { doc, question: question.trim(), selectedSheet, history, previousReply: previousAnswer?.text, previousDetails: previousAnswer?.supportingDetails,
     savedConversation: Boolean(selectedConversation), conversationContext: priorAnswer?.queryContext };
 }
 

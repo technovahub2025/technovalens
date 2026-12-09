@@ -651,6 +651,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       let answerCached = false;
       let answerRetryable = false;
       let answerQueryContext = null;
+      let supportingDetails = "";
       let useJsonFallback = false;
 
       // -----------------------------------------------
@@ -753,6 +754,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                 answerCached = Boolean(payload.cached);
                 answerRetryable = Boolean(payload.retryable);
                 answerQueryContext = payload.queryContext || null;
+                supportingDetails = safeText(payload.supportingDetails);
               }
 
               if (eventName === "failure") {
@@ -824,6 +826,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           answerCached = Boolean(data.cached);
           answerRetryable = Boolean(data.retryable);
           answerQueryContext = data.queryContext || null;
+          supportingDetails = safeText(data.supportingDetails);
 
         } catch (fallbackError) {
           throw new Error(
@@ -849,6 +852,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
         source: answerSource,
         cached: answerCached,
         ...(answerQueryContext?{queryContext:answerQueryContext}:{}),
+        ...(supportingDetails ? { supportingDetails } : {}),
 
         ...(answerRetryable
           ? {
@@ -1227,6 +1231,12 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                       <div className="bubble">
 
                         {m.role === "assistant" ? <ChatMarkdown text={safeText(m.text)} /> : safeText(m.text)}
+                        {m.role === "assistant" && m.supportingDetails && (
+                          <details className="answer-source">
+                            <summary>Source and calculations</summary>
+                            <ChatMarkdown text={safeText(m.supportingDetails)} />
+                          </details>
+                        )}
 
                         {m.source && (
                           <small className="answer-source">

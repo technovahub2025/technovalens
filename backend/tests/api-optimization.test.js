@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import ExcelJS from "exceljs";
+import { renderWorksheetBrief, resolveWorksheetRoles } from "../worksheet-conversation.js";
 
 const fetch = (url, init = {}) => globalThis.fetch(url, { ...init, headers: { 'X-Workspace-Token': '1'.repeat(64), ...init.headers } });
 const backendDir = path.resolve(import.meta.dirname, "..");
@@ -73,7 +74,15 @@ const providerServer = createServer(async (req, res) => {
   const current = JSON.parse(mock.lastPrompt.match(/^Current user message: (.+)$/m)?.[1] || '""');
   let professional;
   if (mock.mode === "professional-conversation") {
-    if (mock.lastPrompt.startsWith("GENERAL_CONVERSATION")) professional = "Hi! How can I help you today? I can help you understand your uploaded documents.";
+    if (mock.lastPrompt.startsWith("WORKSHEET_ROLE_RESOLUTION")) {
+      const columns = JSON.parse(mock.lastPrompt.match(/^Candidate columns: (.+)$/m)[1]);
+      professional = JSON.stringify({ columns: {
+        manager: columns.find(column => column.name === 'Responsible Person')?.id,
+        status: columns.find(column => column.name === 'Status')?.id
+      } });
+    } else if (mock.lastPrompt.startsWith("WORKSHEET_BRIEF_COMPOSITION")) {
+      professional = JSON.stringify({ breakdowns: ['manager', 'fictitious-total', 'status'], findings: ['open-work'], recommendations: ['review-open'] });
+    } else if (mock.lastPrompt.startsWith("GENERAL_CONVERSATION")) professional = "Hi! How can I help you today? I can help you understand your uploaded documents.";
     else if (mock.lastPrompt.startsWith("VERIFIED_ANSWER_REWRITE")) {
       const original = JSON.parse(mock.lastPrompt.match(/^ANSWER:\n(.+)$/m)[1]);
       if (/Tamil la/i.test(current)) professional = `முந்தைய பதிலின் பொருள்:\n\n${original
@@ -85,10 +94,6 @@ const providerServer = createServer(async (req, res) => {
         const [headline, ...references] = original.split("\n\n");
         professional = `| Result |\n| --- |\n| ${headline} |\n\n${references.join("\n\n")}`;
       } else professional = original;
-    } else if (/summari[sz]e this sheet/i.test(current)) {
-      professional = "### Overview\nThe Projects worksheet tracks project ownership, status, and delivery.\n\nAsha handles both pending and completed work.";
-    } else if (current === "Give me a project status report.") {
-      professional = "### Project status\nThe Projects worksheet shows pending and completed work.\n\n### Pending work\nWebsite and Reports are pending.";
     } else if (/summari[sz]e the PDF/i.test(current)) {
       professional = "### Overview\nThe operations review describes a shorter intake process. Staff consolidated intake and assigned responsibility to one team.\n\nSource: Page 1.";
     } else if (current === "Tell me more" && mock.lastPrompt.startsWith("PDF_GROUNDED_ANALYSIS")) {
@@ -919,6 +924,24 @@ test("saved chat supplies bounded history and verified monthly results, with tra
   }
 });
 
+test("semantic role ties require clarification and invalid report selections leave verified content intact", () => {
+  const columns = [
+    { id: "c0", name: "Project Manager", examples: ["Asha"] },
+    { id: "c1", name: "Portfolio Manager", examples: ["Balan"] },
+    { id: "c2", name: "Responsible Person", examples: ["Chitra"] }
+  ];
+  const result = resolveWorksheetRoles(columns, "Who manages the most projects?", '{"columns":{"manager":"c2"}}', ['manager']);
+  assert.equal(result.resolved.manager, undefined);
+  assert.deepEqual(result.ambiguous.manager, ["Project Manager", "Portfolio Manager"]);
+  const brief = renderWorksheetBrief({
+    domain: 'project tracking', figures: [{ id: 'records', text: 'Records: **5**' }],
+    breakdowns: [{ id: 'status', title: 'Status breakdown', column: 'Status', rows: [{ name: 'Processing', value: 4 }] }],
+    findings: [], recommendations: []
+  }, '{"breakdowns":["status","six"],"recommendations":["made-up"]}', true);
+  assert.match(brief.answer, /Records: \*\*5\*\*[\s\S]*Processing \| 4/);
+  assert.doesNotMatch(brief.answer, /six|made-up/);
+});
+
 test("professional conversations use real Excel and PDF documents with guarded model presentation", { timeout: 45000 }, async () => {
   providerServer.listen(0, "127.0.0.1");
   await once(providerServer, "listening");
@@ -946,24 +969,30 @@ test("professional conversations use real Excel and PDF documents with guarded m
     }
     const file = await uploadWorkbook(running.base, [["North", 125], ["South", 90]], [
       ["Projects", [
-        ["Project ID", "Project Manager", "Status", "Delivery"],
-        ["P-01", "Asha", "Pending", "Website"],
-        ["P-02", "Asha", "Complete", "Dashboard"],
-        ["P-03", "Balan", "Pending", "Reports"]
+        ["Project ID", "PM", "Responsible Person", "Status", "Delivery"],
+        ["P-01", "Asha", "Balan", "Pending", "Website"],
+        ["P-02", "Asha", "Balan", "Complete", "Dashboard"],
+        ["P-03", "Balan", "Asha", "Pending", "Reports"]
       ]]
     ]);
     const hello = await turn(file, "Hi", "Projects");
     assert.match(hello.answer, /^Hi! How can I help/);
     const overview = await turn(file, "Summarise this sheet.", "Projects");
-    assert.match(overview.answer, /tracks project ownership/);
+    assert.match(overview.answer, /Project records: \*\*3\*\*/);
     assert.equal(overview.calculation.worksheet, "Projects");
     assert.doesNotMatch(mock.lastPrompt, /How can I help you today/);
     const projectReport = await turn(file, "Give me a project status report.", "Projects");
-    assert.match(projectReport.answer, /### Project status[\s\S]*Website and Reports are pending/);
+    assert.match(projectReport.answer, /### Executive summary[\s\S]*\| Pending \| 2 \|[\s\S]*### Recommendations/);
+    assert.doesNotMatch(projectReport.answer, /fictitious-total/);
     assert.doesNotMatch(projectReport.answer, /please specify|page unverified/i);
+    const shorterReport = await turn(file, "Make it shorter and more professional.", "Projects");
+    assert.ok(shorterReport.answer.length < projectReport.answer.length);
+    assert.match(shorterReport.answer, /Pending \*\*2\*\*/);
     const ranking = await turn(file, "Who manages the most projects?", "Projects");
     assert.match(ranking.answer, /Asha.*most projects.*\*\*2\*\*/);
     assert.equal(ranking.queryContext.filters[0].value, "Asha");
+    assert.equal(ranking.queryContext.entityColumn, "PM");
+    assert.match(ranking.supportingDetails, /Excel rows/);
     const asTable = await turn(file, "Show it in a table.", "Projects");
     assert.match(asTable.answer, /\| Result \|[\s\S]*Asha.*\*\*2\*\*/);
     const translated = await turn(file, "Tamil la sollunga.", "Projects");

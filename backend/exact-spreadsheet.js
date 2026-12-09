@@ -184,7 +184,7 @@ export function answerSheetQuestion(sheet,plan){
   const selected=indices.map(index=>sheet.rows[index]);
   const groupQuestion=question.replace(/\b(?:sort(?:ed)? by|order by)\s+.+$/i,'');
   const byClause=groupQuestion.match(/\bby\s+(.+?)(?=\s+where\s+|$)/i);
-  const groupedColumn=byClause?sheet.columns.find(c=>normalize(byClause[1])===normalize(c)||columnMentioned(byClause[1],c)):null;
+  const groupedColumn=plan.group || (byClause?sheet.columns.find(c=>normalize(byClause[1])===normalize(c)) || sheet.columns.find(c=>columnMentioned(byClause[1],c)):null);
   if(byClause&&!groupedColumn&&!/\bmonth\b/i.test(byClause[1]))return clarify('an exact grouping column using "by Column".');
   const stats=sheet.analytics||analyzeDataset(sheet);
   const numeric=sheet.columns.filter(column=>{const values=sheet.rows.map(row=>row[column]).filter(value=>!isBlank(value));return values.length>0&&values.filter(value=>parseNumeric(value)!==null).length/values.length>=.8;});
@@ -242,7 +242,7 @@ export function answerSheetQuestion(sheet,plan){
       : `There are no data rows in ${sheet.name}, so the percentage is undefined.`;
   }
   else if(operation==='count'){
-    if(groupedColumn){const groups=new Map();for(const row of selected){const key=isBlank(row[groupedColumn])?'(blank)':String(row[groupedColumn]);groups.set(key,(groups.get(key)||0)+1);}const data=[...groups].map(([name,value])=>({name,value}));calculation={...calculation,groupColumn:groupedColumn,data};answer=`Record counts by ${groupedColumn} in ${sheet.name}: ${data.slice(0,30).map(g=>`${g.name}: ${g.value}`).join('; ')}.${data.length>30?` Showing 30 of ${data.length} groups; narrow the filter for others.`:''}`;}
+    if(groupedColumn){const groups=new Map();for(const row of selected){const key=isBlank(row[groupedColumn])?'(blank)':String(row[groupedColumn]);groups.set(key,(groups.get(key)||0)+1);}const data=[...groups].map(([name,value])=>({name,value}));calculation={...calculation,groupColumn:groupedColumn,data};reference.columns.push({name:groupedColumn,letter:letter(sheet.columns.indexOf(groupedColumn))});answer=`Record counts by ${groupedColumn} in ${sheet.name}: ${data.slice(0,30).map(g=>`${g.name}: ${g.value}`).join('; ')}.${data.length>30?` Showing 30 of ${data.length} groups; narrow the filter for others.`:''}`;}
     else answer=`There are ${indices.length} data rows in ${sheet.name}.`;
   }
   else if(operation==='duplicates'||operation==='missing'){
