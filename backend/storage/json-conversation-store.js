@@ -115,6 +115,10 @@ export class JsonConversationStore {
         ? { cached: true }
         : {}),
 
+      ...(input.role==='assistant'&&input.queryContext&&typeof input.queryContext.worksheet==='string'&&Array.isArray(input.queryContext.filters)
+        ? {queryContext:{worksheet:input.queryContext.worksheet.slice(0,200),filters:input.queryContext.filters.slice(0,12).filter(item=>item&&typeof item.column==='string'&&typeof item.operator==='string'&&typeof item.value==='string').map(item=>({column:item.column.slice(0,200),operator:item.operator.slice(0,12),value:item.value.slice(0,100),...(typeof item.end==='string'?{end:item.end.slice(0,100)}:{}),...(Number.isInteger(item.group)?{group:item.group}:{})})),columns:Array.isArray(input.queryContext.columns)?input.queryContext.columns.filter(value=>typeof value==='string').slice(0,32).map(value=>value.slice(0,200)):[]}}
+        : {}),
+
       ...(input.retryRequest &&
       typeof input.retryRequest.question === "string"
         ? {

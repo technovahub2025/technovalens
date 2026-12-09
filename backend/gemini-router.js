@@ -1,5 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
-import { classifyGeminiQuota, getHttpStatus, getProviderErrorDetails } from './gemini-errors.js';
+import { classifyGeminiQuota, getHttpStatus, getProviderErrorDetails, isGeminiNetworkError } from './gemini-errors.js';
 
 export const AI_REQUEST_TIMEOUT_MS = 90_000;
 
@@ -72,8 +72,7 @@ function fallbackReason(error) {
   if (status === 408 || status === 504 || error.name === 'TimeoutError') return 'timeout';
   if (status === 404 || (status === 400 && /model.*(?:not (?:found|available)|does not exist|retired)/i.test(message))) return 'model-unavailable';
   if (status >= 500 && ![501, 505, 506, 510, 511].includes(status)) return 'provider-unavailable';
-  if (!status && (/fetch failed|failed to fetch|network error|socket hang up/i.test(message) ||
-    /^(?:ECONN|EAI_AGAIN|ENOTFOUND|ENET|EHOST|EPIPE|ETIMEDOUT|UND_ERR_)/.test(error.cause?.code || error.code || ''))) return 'network';
+  if (isGeminiNetworkError(error)) return 'network';
   return null;
 }
 

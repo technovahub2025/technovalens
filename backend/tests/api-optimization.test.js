@@ -841,7 +841,7 @@ test("saved chat supplies bounded history and verified monthly results, with tra
     const beforeAuthError = mock.calls;
     const authError = await submit(general.id, null, "Can you help me plan a review?");
     assert.equal(authError.status, 401);
-    assert.equal((await authError.json()).code, "AI_PROVIDER_ERROR");
+    assert.equal((await authError.json()).code, "GEMINI_PROVIDER_AUTH_FAILED");
     assert.equal(mock.calls - beforeAuthError, 1);
 
     for (const [mode, prompt] of [
@@ -867,6 +867,18 @@ test("saved chat supplies bounded history and verified monthly results, with tra
     const rejected = await (await submit(conversationId, fileId, "Interpret the sales figures for investors", "Monthly Sales")).json();
     assert.equal(rejected.source, "local-spreadsheet");
     assert.doesNotMatch(rejected.answer, /999999/);
+
+    const filtered = await (await submit(conversationId, fileId, "List rows where Revenue >= 100", "Monthly Sales")).json();
+    assert.equal(filtered.calculation.matchedRows, 2);
+    assert.equal(filtered.queryContext.worksheet, "Monthly Sales");
+    const savedAnswer = await post("/api/conversations/" + conversationId + "/messages", {
+      role: "assistant", text: filtered.answer, fileId, source: filtered.source, queryContext: filtered.queryContext
+    });
+    assert.equal(savedAnswer.status, 201);
+    const followUpCount = await submit(conversationId, fileId, "How many are there?", null, "/api/ai/ask/progress");
+    const completion = (await followUpCount.text()).match(/^event: complete\ndata: (.+)$/m);
+    assert.ok(completion);
+    assert.equal(JSON.parse(completion[1]).calculation.value, 2);
   } finally {
     delete mock.attempts;
     if (running) await stopBackend(running.child);

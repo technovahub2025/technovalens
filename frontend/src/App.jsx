@@ -33,8 +33,7 @@ const MAX_UPLOAD_SIZE = 50 * 1024 * 1024;
 // =====================================================
 
 function apiErrorMessage(error, fallback = "The request could not be completed.") {
-  const providerFailure = error?.analysisFailed || error?.response?.data?.code === "AI_PROVIDER_ERROR";
-  const workspaceMessage = providerFailure ? "" : workspaceFailureMessage(error);
+  const workspaceMessage = workspaceFailureMessage(error);
   if (workspaceMessage) return workspaceMessage;
   const response = error?.response;
   const status = error?.apiStatus || response?.status;
@@ -91,6 +90,8 @@ function apiErrorMessage(error, fallback = "The request could not be completed."
   if (status === 502) {
     return message || "The AI is temporarily unavailable. Please try again shortly.";
   }
+
+  if (status === 401) return message || "The AI provider rejected the request.";
 
   if (status >= 500) {
     return message || "The service could not complete this request. Please try again shortly.";
@@ -649,6 +650,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       let answerSource = "gemini";
       let answerCached = false;
       let answerRetryable = false;
+      let answerQueryContext = null;
       let useJsonFallback = false;
 
       // -----------------------------------------------
@@ -750,6 +752,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                 answerCached = Boolean(payload.cached);
                 answerRetryable = Boolean(payload.retryable);
+                answerQueryContext = payload.queryContext || null;
               }
 
               if (eventName === "failure") {
@@ -762,6 +765,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                 error.analysisFailed = true;
                 error.apiStatus = payload.status;
+                error.apiCode = payload.code;
 
                 throw error;
               }
@@ -819,6 +823,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
           answerCached = Boolean(data.cached);
           answerRetryable = Boolean(data.retryable);
+          answerQueryContext = data.queryContext || null;
 
         } catch (fallbackError) {
           throw new Error(
@@ -843,6 +848,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
         text: safeText(answer, "I couldn't produce an answer."),
         source: answerSource,
         cached: answerCached,
+        ...(answerQueryContext?{queryContext:answerQueryContext}:{}),
 
         ...(answerRetryable
           ? {

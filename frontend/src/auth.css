@@ -3,11 +3,11 @@
 .auth-card{width:100%;box-sizing:border-box;background:#fff;border:1px solid #eee9f4;border-radius:20px;padding:36px;box-shadow:0 12px 45px #49306e0c}
 .auth-brand {
   display: block;
-  width: 270px;
+  width: 260px;
   max-width: 100%;
   height: auto;
   object-fit: contain;
-  margin: 0 auto 18px;
+  margin: 0 auto 30px;
 }
 .auth-card h2{font-size:28px;font-weight:700;letter-spacing:-.035em;line-height:1.25;text-align:center;margin:0 0 10px;color:#29243a}
 .auth-card p{font-size:13px;line-height:1.7;color:#7a7287;margin:0 0 24px}
@@ -38,6 +38,6 @@
 @media (max-width: 480px) {
   .auth-brand {
     width: 230px;
-    margin-bottom: 16px;
+    margin-bottom: 26px;
   }
 }

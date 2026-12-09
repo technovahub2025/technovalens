@@ -162,6 +162,9 @@ test('CSV headers, empty files, duplicates, mixed types and chart coverage', asy
   await assert.rejects(parseSpreadsheet(Buffer.from(Array.from({length:257},(_,i)=>`C${i}`).join(',')),'csv'), /256 columns/);
   const invalidDates = analyzeDataset({name:'Invalid dates',rows:[{Date:'2026-02-31',Amount:1},{Date:'2026-02-31',Amount:2}]});
   assert.equal(invalidDates.types.date.length,0); assert.equal(invalidDates.charts.trend.data.length,0);
+  const validDates = analyzeDataset({name:'Excel date serials',rows:[{Date:46281,Amount:3},{Date:'16/09/2026',Amount:4}]});
+  assert.deepEqual(validDates.types.date,['Date']);
+  assert.deepEqual(validDates.charts.trend.data,[{period:'2026-09',value:7}]);
 });
 
 test('Excel and paginated PDF exports contain real summaries, charts and all column profiles', async () => {

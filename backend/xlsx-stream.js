@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import { StringDecoder } from 'node:string_decoder';
 import { parse as csvParse } from 'csv-parse';
 import { createParserTimings } from './parser-timings.js';
+import {normalizeCalendarDate} from './date-normalization.js';
 
 const MAIN = new Set(['http://schemas.openxmlformats.org/spreadsheetml/2006/main', 'http://purl.oclc.org/ooxml/spreadsheetml/main']);
 const MAX_ROWS=100000, MAX_COLUMNS=256, MAX_CELLS=2000000, MAX_EXPANDED=128*1024*1024;
@@ -133,7 +134,7 @@ export async function streamSpreadsheet(buffer,ext,directory,{onProgress=()=>{},
           if(node.local==='c'&&cell){let value=null;
             if(cell.formula&&(!cell.hasValue||!cell.value.trim()))uncachedFormulas++;
             if(cell.type==='inlineStr')value=cell.inline;
-            else if(cell.hasValue){if(cell.type==='s')value=strings.get(+cell.value);else if(cell.type==='b')value=cell.value==='1';else if(cell.type==='e')value=null;else if(['str','d'].includes(cell.type))value=cell.value;else if(cell.value.trim()){value=Number(cell.value);if(!Number.isFinite(value))throw new Error('Invalid numeric XLSX cell.');if(dateStyles[cell.style]){const date=new Date(Math.round((value-25569+(date1904?1462:0))*86400000));value=Number.isFinite(date.valueOf())?date.toISOString():null;}}}
+            else if(cell.hasValue){if(cell.type==='s')value=strings.get(+cell.value);else if(cell.type==='b')value=cell.value==='1';else if(cell.type==='e')value=null;else if(['str','d'].includes(cell.type))value=cell.value;else if(cell.value.trim()){value=Number(cell.value);if(!Number.isFinite(value))throw new Error('Invalid numeric XLSX cell.');if(dateStyles[cell.style]){const day=normalizeCalendarDate(Math.floor(value),{date1904});const time=Math.round((value-Math.floor(value))*86400000);const midnight=day?Date.parse(`${day}T00:00:00.000Z`):NaN;value=Number.isFinite(midnight)?new Date(midnight+time).toISOString():null;}}}
             if(!blank(value)||cell.formula){if(cell.column>=MAX_COLUMNS)throw limit();row.values[cell.column]=value;width=Math.max(width,cell.column+1);}cell=null;
           }
           if(node.local==='row'&&row){if(Object.keys(row.values).length||row.formulas){writer.write(row);if(candidates.length<25)candidates.push(row);}row=null;}

@@ -1,7 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {planSpreadsheetQuestion,answerSheetQuestion,resolveWorksheetScope} from '../exact-spreadsheet.js';
+import {planSpreadsheetQuestion,answerSheetQuestion,resolveWorksheetScope,validateSpreadsheetOperation} from '../exact-spreadsheet.js';
+import {analyzeDataset,buildCompactSheetContext} from '../analytics.js';
 import {answerPdfLocally} from '../local-document.js';
+import {normalizeCalendarDate} from '../date-normalization.js';
+import {classifyColumns} from '../column-semantics.js';
+import {rccSheet} from './fixtures/rcc-workbook.js';
 
 const sheet={name:'Sales',columns:['Region','Revenue','Date'],sourceRows:[3,4,7,8],rows:[
   {Region:'North',Revenue:100,Date:'2026-01-01'},
@@ -109,7 +113,8 @@ test('exact answers use all rows, explicit columns, filters and actual Excel ref
 });
 test('ambiguous sheets, columns, currencies, dates and unsupported filters never guess',()=>{
   assert.equal(planSpreadsheetQuestion([sheet,{...sheet,name:'Costs'}],'total Revenue').clarification,true);
-  for(const q of ['total Profit','total Revenue where Region near North','total Revenue where Date between 2026-02-30 and 2026-03-01','total Revenue where Region = North or Region = South'])assert.equal(ask(q).clarification,true,q);
+  for(const q of ['total Profit','total Revenue where Region near North','total Revenue where Date between 2026-02-30 and 2026-03-01'])assert.equal(ask(q).clarification,true,q);
+  assert.equal(ask('total Revenue where Region = North or Region = South').calculation.value,350);
   const mixed={...sheet,rows:[{Region:'North',Revenue:'$10',Date:null},{Region:'South',Revenue:'€20',Date:null}]};
   assert.equal(answerSheetQuestion(mixed,{operation:'sum',question:'total Revenue'}).clarification,true);
 });
@@ -140,6 +145,77 @@ test('case-distinct workbook columns require an explicit exact column name',()=>
   assert.equal(ambiguous.clarification,true);
   assert.equal(answerSheetQuestion(data,{operation:'sum',question:'total column "Qty"'}).calculation.value,10);
   assert.equal(answerSheetQuestion(data,{operation:'sum',question:'total column "QTY"'}).calculation.value,200);
+});
+test('natural date filters return actual RCC project names across supported date formats',()=>{
+  for(const question of ['List the project names that has lead date 16-9-26.','Show projects with lead date 16 September 2026.','Which projects have a lead date of 16/09/2026?']){
+    const plan=planSpreadsheetQuestion([rccSheet],question,{selectedSheet:'RCC'}),result=answerSheetQuestion(rccSheet,plan);
+    assert.equal(result.calculation.matchedRows,4,question);
+    assert.deepEqual(result.calculation.rows.map(row=>row['Project name']),['Riverside Clinic','Central Hospital','Lakeside School','Riverside Annex']);
+    assert.match(result.answer,/Excel row 6/);
+  }
+});
+test('date normalization supports serials, JS dates, month names and timezone-free calendar comparisons',()=>{
+  assert.equal(normalizeCalendarDate('16-9-26'),'2026-09-16');
+  assert.equal(normalizeCalendarDate('16-09-2026'),'2026-09-16');
+  assert.equal(normalizeCalendarDate('16/09/26'),'2026-09-16');
+  assert.equal(normalizeCalendarDate('16/09/2026'),'2026-09-16');
+  assert.equal(normalizeCalendarDate('09/16/2026',{locale:'en-US'}),'2026-09-16');
+  assert.equal(normalizeCalendarDate('03/04/2026'),'2026-04-03');
+  assert.equal(normalizeCalendarDate('03/04/2026',{locale:'en-US'}),'2026-03-04');
+  assert.equal(normalizeCalendarDate('16 September 2026'),'2026-09-16');
+  assert.equal(normalizeCalendarDate('September 16, 2026'),'2026-09-16');
+  assert.equal(normalizeCalendarDate(new Date('2026-09-16T23:30:00-07:00')),'2026-09-17');
+  assert.equal(normalizeCalendarDate(46281),'2026-09-16');
+  assert.equal(normalizeCalendarDate(0,{date1904:true}),'1904-01-01');
+  assert.equal(normalizeCalendarDate(1),'1900-01-01');
+  assert.equal(normalizeCalendarDate('31-02-2026'),null);
+});
+test('RCC semantic roles protect identifiers, stages and revisions while explicit calculation remains supported',()=>{
+  const roles=classifyColumns(rccSheet);
+  assert.equal(roles['S.No'].role,'serial-number');assert.equal(roles['Project code'].role,'identifier');
+  assert.equal(roles.Stage.role,'category');assert.equal(roles.Revision.role,'revision');
+  assert.deepEqual(analyzeDataset(rccSheet).types.numeric,['S.No','Project code','Revision','Contract value']);
+  const summary=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'Summarise this sheet',{selectedSheet:'RCC'}));
+  assert.doesNotMatch(summary.answer,/S\.No: total|Project code: total|Revision: total|Stage: total/);
+  const average=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'What is the average Project code?',{selectedSheet:'RCC'}));
+  assert.equal(average.calculation.value,1196);
+  assert.equal(answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'What is the average project codes?',{selectedSheet:'RCC'})).calculation.value,1196);
+  const aiContext=JSON.parse(buildCompactSheetContext([rccSheet],'recommendations').context)[0];
+  assert.deepEqual(Object.keys(aiContext.statistics.columnStats),['Contract value']);
+});
+test('RCC supports implicit category and numeric filters, OR, and column selection',()=>{
+  const stage=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'Which projects are in stage 2?',{selectedSheet:'RCC'}));
+  assert.equal(stage.calculation.matchedRows,3);
+  const revision=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'Show projects with revision greater than 1',{selectedSheet:'RCC'}));
+  assert.equal(revision.calculation.matchedRows,3);
+  const selected=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'List projects where Stage = 2 or Stage = 3',{selectedSheet:'RCC'}));
+  assert.equal(selected.calculation.matchedRows,4);
+  assert.deepEqual(selected.calculation.columns,['Project name','Stage']);
+});
+test('validated follow-up context keeps the prior worksheet and filters and selects requested columns',()=>{
+  const first=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'List the project names that has lead date 16-9-26.',{selectedSheet:'RCC'}));
+  const context={worksheet:first.calculation.worksheet,filters:first.calculation.filters,columns:first.calculation.columns};
+  const secondPlan=planSpreadsheetQuestion([rccSheet],'Show their project codes',{context});
+  assert.deepEqual(secondPlan.sheetNames,['RCC']);assert.equal(secondPlan.contextual,true);
+  const second=answerSheetQuestion(rccSheet,secondPlan);
+  assert.equal(second.calculation.matchedRows,4);assert.deepEqual(second.calculation.columns,['Project name','Project code']);
+  const countPlan=planSpreadsheetQuestion([rccSheet],'How many are there?',{context});
+  assert.equal(answerSheetQuestion(rccSheet,countPlan).calculation.value,4);
+  const union=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'List projects where Stage = 2 or Stage = 3',{selectedSheet:'RCC'}));
+  const narrowed=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'Show their project codes with revision greater than 1',{context:{worksheet:'RCC',filters:union.calculation.filters,columns:union.calculation.columns}}));
+  assert.equal(narrowed.calculation.matchedRows,3);
+});
+test('sorting and date ranges are deterministic and validated against worksheet columns',()=>{
+  const sorted=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'List all projects sorted by Project code descending',{selectedSheet:'RCC'}));
+  assert.deepEqual(sorted.calculation.rows.map(row=>row['Project code']),[1204,1203,1202,1201,1170]);
+  const range=answerSheetQuestion(rccSheet,planSpreadsheetQuestion([rccSheet],'List projects where Lead date between 16 September 2026 and 17 September 2026',{selectedSheet:'RCC'}));
+  assert.equal(range.calculation.matchedRows,5);
+});
+test('structured operations reject unknown columns, unsupported operators and mismatched numeric values',()=>{
+  assert.equal(validateSpreadsheetOperation(rccSheet,{operation:'list',filters:[{column:'Secret',operator:'=',value:'x'}]}).valid,false);
+  assert.equal(validateSpreadsheetOperation(rccSheet,{operation:'list',filters:[{column:'Stage',operator:'execute',value:'2'}]}).valid,false);
+  assert.equal(validateSpreadsheetOperation(rccSheet,{operation:'list',filters:[{column:'Revision',operator:'>',value:'many'}]}).valid,false);
+  assert.equal(validateSpreadsheetOperation(rccSheet,{operation:'list',filters:[{column:'Lead date',operator:'between',value:'2026-09-17',end:'2026-09-16'}]}).valid,false);
 });
 test('PDF text without verified page markers cannot produce a page citation',()=>{
   const text='Production revenue was 125 units. Production costs were 80 units. Production workers improved output during the year. '.repeat(10);
