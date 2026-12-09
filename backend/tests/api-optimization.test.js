@@ -70,14 +70,46 @@ const providerServer = createServer(async (req, res) => {
     return;
   }
   const languageInstruction = requestBody?.systemInstruction?.parts?.[0]?.text || "";
-  const generatedText = mock.mode === "fabricated-figure" ? "Projected revenue is 999999 units."
+  const current = JSON.parse(mock.lastPrompt.match(/^Current user message: (.+)$/m)?.[1] || '""');
+  let professional;
+  if (mock.mode === "professional-conversation") {
+    if (mock.lastPrompt.startsWith("GENERAL_CONVERSATION")) professional = "Hi! How can I help you today? I can help you understand your uploaded documents.";
+    else if (mock.lastPrompt.startsWith("VERIFIED_ANSWER_REWRITE")) {
+      const original = JSON.parse(mock.lastPrompt.match(/^ANSWER:\n(.+)$/m)[1]);
+      if (/Tamil la/i.test(current)) professional = `முந்தைய பதிலின் பொருள்:\n\n${original
+        .replace('Result', 'முடிவு').replace('has the most projects in', 'தாளில் அதிக திட்டங்களை நிர்வகிக்கிறார்:')
+        .replace('with', 'மொத்தம்').replace('Source: worksheet', 'ஆதாரம்: தாள்')
+        .replace('all columns', 'அனைத்து நெடுவரிசைகள்').replace('Excel rows', 'எக்செல் வரிசைகள்')
+        .replace('matching records', 'பொருந்தும் பதிவுகள்')}`;
+      else if (current === "Show it in a table.") {
+        const [headline, ...references] = original.split("\n\n");
+        professional = `| Result |\n| --- |\n| ${headline} |\n\n${references.join("\n\n")}`;
+      } else professional = original;
+    } else if (/summari[sz]e this sheet/i.test(current)) {
+      professional = "### Overview\nThe Projects worksheet tracks project ownership, status, and delivery.\n\nAsha handles both pending and completed work.";
+    } else if (current === "Give me a project status report.") {
+      professional = "### Project status\nThe Projects worksheet shows pending and completed work.\n\n### Pending work\nWebsite and Reports are pending.";
+    } else if (/summari[sz]e the PDF/i.test(current)) {
+      professional = "### Overview\nThe operations review describes a shorter intake process. Staff consolidated intake and assigned responsibility to one team.\n\nSource: Page 1.";
+    } else if (current === "Tell me more" && mock.lastPrompt.startsWith("PDF_GROUNDED_ANALYSIS")) {
+      professional = JSON.stringify({
+        sourceFacts: [{ quote: "Staff consolidated intake and assigned responsibility to one team.", page: 1 }],
+        response: "The review attributes the operational change to a shared intake process. It does not establish how much each change contributed."
+      });
+    } else if (current === "What is the marketing budget?") {
+      professional = "The Projects worksheet does not provide a marketing budget.";
+    } else if (current === "Yes." || current === "No." || current === "Continue.") {
+      professional = "I’ll continue from the previous finding about project ownership.";
+    }
+  }
+  const generatedText = professional || (mock.mode === "fabricated-figure" ? "Projected revenue is 999999 units."
     : mock.lastPrompt.includes('GENERAL_CONVERSATION') && languageInstruction.includes('in Tamil') ? "வணக்கம்! உங்களுக்கு எப்படி உதவலாம்?"
     : mock.lastPrompt.includes('GENERAL_CONVERSATION') && languageInstruction.includes('in Tanglish') ? "Vanakkam! Enna help venum?"
     : mock.lastPrompt.includes('PDF_GROUNDED_ANALYSIS')
     ? JSON.stringify({sourceFacts:[],analysis:['Assess capacity and operating costs alongside the reported business performance.'],analyticalSuggestions:['Consider measuring customer retention, product profitability, marketing ROI, regional sales, cash flow and future forecasts.']})
     : mock.lastMime === "application/json"
     ? JSON.stringify({ summary: "Regional revenues differ.", keyInsights: ["North leads."], trends: [], anomalies: [], recommendations: ["Review the regional mix."] })
-    : "The regional data shows two distinct revenue levels.";
+    : "The regional data shows two distinct revenue levels.");
   res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
     candidates: [{ content: { role: "model", parts: [{ text: generatedText }] }, finishReason: "STOP" }],
     usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 12, totalTokenCount: 132 }
@@ -881,6 +913,98 @@ test("saved chat supplies bounded history and verified monthly results, with tra
     assert.equal(JSON.parse(completion[1]).calculation.value, 2);
   } finally {
     delete mock.attempts;
+    if (running) await stopBackend(running.child);
+    await new Promise(resolve => providerServer.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("professional conversations use real Excel and PDF documents with guarded model presentation", { timeout: 45000 }, async () => {
+  providerServer.listen(0, "127.0.0.1");
+  await once(providerServer, "listening");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "technovalens-professional-chat-"));
+  let running;
+  try {
+    mock.mode = "professional-conversation"; mock.calls = 0; mock.callsByModel = {}; mock.delayMs = 0;
+    running = await startBackend({ dataDir, budget: 50 });
+    const post = (route, body) => fetch(running.base + route, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+    });
+    async function turn(file, question, selectedSheet = null) {
+      const messageRoute = "/api/conversations/" + file.conversationId + "/messages";
+      const user = await post(messageRoute, { role: "user", text: question, fileId: file.fileId, selectedSheet });
+      assert.equal(user.status, 201);
+      const { id: questionId } = await user.json();
+      const response = await post("/api/ask", { fileId: file.fileId, conversationId: file.conversationId, question, questionId, selectedSheet });
+      assert.equal(response.status, 200);
+      const answer = await response.json();
+      const saved = await post(messageRoute, {
+        role: "assistant", text: answer.answer, source: answer.source, fileId: file.fileId, queryContext: answer.queryContext
+      });
+      assert.equal(saved.status, 201);
+      return answer;
+    }
+    const file = await uploadWorkbook(running.base, [["North", 125], ["South", 90]], [
+      ["Projects", [
+        ["Project ID", "Project Manager", "Status", "Delivery"],
+        ["P-01", "Asha", "Pending", "Website"],
+        ["P-02", "Asha", "Complete", "Dashboard"],
+        ["P-03", "Balan", "Pending", "Reports"]
+      ]]
+    ]);
+    const hello = await turn(file, "Hi", "Projects");
+    assert.match(hello.answer, /^Hi! How can I help/);
+    const overview = await turn(file, "Summarise this sheet.", "Projects");
+    assert.match(overview.answer, /tracks project ownership/);
+    assert.equal(overview.calculation.worksheet, "Projects");
+    assert.doesNotMatch(mock.lastPrompt, /How can I help you today/);
+    const projectReport = await turn(file, "Give me a project status report.", "Projects");
+    assert.match(projectReport.answer, /### Project status[\s\S]*Website and Reports are pending/);
+    assert.doesNotMatch(projectReport.answer, /please specify|page unverified/i);
+    const ranking = await turn(file, "Who manages the most projects?", "Projects");
+    assert.match(ranking.answer, /Asha.*most projects.*\*\*2\*\*/);
+    assert.equal(ranking.queryContext.filters[0].value, "Asha");
+    const asTable = await turn(file, "Show it in a table.", "Projects");
+    assert.match(asTable.answer, /\| Result \|[\s\S]*Asha.*\*\*2\*\*/);
+    const translated = await turn(file, "Tamil la sollunga.", "Projects");
+    assert.match(translated.answer, /முந்தைய பதிலின் பொருள்/);
+    assert.match(translated.answer, /Asha/);
+    assert.match(translated.answer, /\*\*2\*\*/);
+    assert.doesNotMatch(mock.lastPrompt, /CURRENT WORKBOOK|Earlier conversation|Balan/);
+    const detail = await turn(file, "Tell me more about him.", "Projects");
+    assert.match(detail.answer, /Website/);
+    assert.match(detail.answer, /Dashboard/);
+    assert.doesNotMatch(detail.answer, /Balan|page unverified/i);
+    const pending = await turn(file, "List his pending projects.", "Projects");
+    assert.equal(pending.calculation.matchedRows, 1);
+    assert.match(pending.answer, /Website/);
+    assert.doesNotMatch(pending.answer, /Dashboard|Balan/);
+    const confirmed = await turn(file, "Yes.", "Projects");
+    assert.match(confirmed.answer, /continue from the previous finding/);
+    assert.match(mock.lastPrompt, /Earlier conversation/);
+    const missing = await turn(file, "What is the marketing budget?", "Projects");
+    assert.match(missing.answer, /does not provide a marketing budget/);
+    mock.mode = "fabricated-figure";
+    const rejectedRewrite = await turn(file, "Make it shorter.", "Projects");
+    assert.equal(rejectedRewrite.source, "local");
+    assert.match(rejectedRewrite.answer, /does not provide a marketing budget/);
+    assert.doesNotMatch(rejectedRewrite.answer, /999999/);
+    mock.mode = "professional-conversation";
+    const calls = mock.calls;
+    const missingRevenue = await turn(file, "What is the total revenue?", "Projects");
+    assert.match(missingRevenue.answer, /Projects.*has no revenue column/);
+    const revenue = await turn(file, "What is the total revenue?", "Sales");
+    assert.equal(revenue.calculation.value, 215);
+    assert.equal(mock.calls, calls);
+    const pdf = await uploadPdf(running.base, "The operations review describes a shorter intake process. Staff consolidated intake and assigned responsibility to one team. Managers reported fewer duplicated checks.", "operations-review.pdf");
+    const pdfSummary = await turn(pdf, "Summarise the PDF.");
+    assert.match(pdfSummary.answer, /shorter intake process.*Page 1/s);
+    assert.equal(pdfSummary.source, "gemini-primary");
+    const pdfFollowUp = await turn(pdf, "Tell me more");
+    assert.match(pdfFollowUp.answer, /shared intake process.*Staff consolidated intake.*\[Page 1\]/s);
+    assert.match(mock.lastPrompt, /Earlier conversation/);
+    assert.doesNotMatch(mock.lastPrompt, /Asha|Projects worksheet/);
+  } finally {
     if (running) await stopBackend(running.child);
     await new Promise(resolve => providerServer.close(resolve));
     await rm(dataDir, { recursive: true, force: true });
