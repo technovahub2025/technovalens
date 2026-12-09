@@ -1,4 +1,4 @@
-import {getHttpStatus,getProviderErrorDetails,classifyGeminiQuota,isDailyGeminiQuotaError,userFacingGeminiError} from './gemini-errors.js';
+import {getHttpStatus,isDailyGeminiQuotaError,userFacingGeminiError} from './gemini-errors.js';
 import express from "express";
 import cors from "cors";
 import multer from "multer";
@@ -8,7 +8,8 @@ import { parseSpreadsheetInWorker, querySpreadsheetInWorker, validateSheets, par
 import { attachStoredSheets, clearSheetCache } from './sheet-storage.js';
 import { pipeline } from 'node:stream/promises';
 import { FileConversationStore } from "./storage/file-conversation-store.js";
-import { GoogleGenAI } from "@google/genai";
+import { AI_REQUEST_TIMEOUT_MS, aiDeadline, createGeminiClient, createGeminiRouter, geminiConfig, untilAborted } from "./gemini-router.js";
+import { assistantInstruction, compactHistory, contextualQuestion, interpretLanguage, localizeCalculation, isSocialQuestion, verifiedSpreadsheetFigures } from "./chat-context.js";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
 import fs from "fs";
@@ -30,22 +31,15 @@ import {isRequestId} from './conversation-message.js';
 const envPath = fileURLToPath(new URL("./.env", import.meta.url));
 const envResult = dotenv.config({ path: envPath });
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim() || "";
-const PRIMARY_GEMINI_MODEL = process.env.PRIMARY_GEMINI_MODEL?.trim() || process.env.GEMINI_MODEL?.trim() || "gemini-flash-latest";
-const FALLBACK_GEMINI_MODEL = process.env.FALLBACK_GEMINI_MODEL?.trim() || "";
+const aiConfig = geminiConfig();
+const { primaryModel: PRIMARY_GEMINI_MODEL, fallbackModel: FALLBACK_GEMINI_MODEL } = aiConfig;
+const isFallbackModel = model => aiConfig.fallbackEnabled && model === FALLBACK_GEMINI_MODEL;
 const GEMINI_API_BASE_URL = process.env.GEMINI_API_BASE_URL?.trim();
+const aiStatus = { configured: Boolean(GEMINI_API_KEY), ...aiConfig, requestTimeoutMs: AI_REQUEST_TIMEOUT_MS };
 if (envResult.error && envResult.error.code !== "ENOENT") {
-  console.error("Could not load backend/.env:", envResult.error.message);
+  console.error("Could not load backend/.env:", envResult.error.code);
 }
-console.info("Gemini configuration:", {
-  apiKeyConfigured: Boolean(GEMINI_API_KEY),
-  customApiBaseUrlConfigured: Boolean(GEMINI_API_BASE_URL),
-  primaryModel: PRIMARY_GEMINI_MODEL,
-  fallbackModelConfigured: Boolean(FALLBACK_GEMINI_MODEL),
-  envFileLoaded: !envResult.error
-});
-if (GEMINI_API_BASE_URL) {
-  console.warn("GEMINI_API_BASE_URL is set; Gemini requests will use this custom endpoint instead of Google's default API endpoint.");
-}
+console.info("Gemini configuration:", aiStatus);
 
 const app = express();
 app.disable('x-powered-by');
@@ -95,7 +89,7 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use('/api',(req,res,next)=>{
-  if(storageReadOnly&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!req.path.startsWith('/ai/ask'))return res.status(503).json({code:'STORAGE_READ_ONLY',error:'Storage is in read-only verification mode. No history or uploads were changed.'});
+  if(storageReadOnly&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!['/ai/ask','/ai/ask/progress','/ask'].includes(req.path))return res.status(503).json({code:'STORAGE_READ_ONLY',error:'Storage is in read-only verification mode. No history or uploads were changed.'});
   next();
 });
 // Hold the activity barrier through both operation settlement and response end.
@@ -157,7 +151,7 @@ let conversationStore;
 let durableDocuments;
 const CACHE_PATH = path.join(DATA_DIR, "analysis-cache.json");
 const USAGE_PATH = path.join(DATA_DIR, "gemini-usage.json");
-const PROMPT_VERSION = "2026-11-15-division-pdf-v6";
+const PROMPT_VERSION = "dual-model-context-v1";
 const CACHE_TTL_MS = Math.max(60_000, Number(process.env.ANALYSIS_CACHE_TTL_MS) || 24 * 60 * 60 * 1000);
 const requestedDailyBudget = Number.parseInt(process.env.GEMINI_DAILY_BUDGET, 10);
 const DAILY_GEMINI_BUDGET = Number.isInteger(requestedDailyBudget) ? Math.max(0, requestedDailyBudget) : 15;
@@ -293,17 +287,15 @@ const geminiUsage = {
 if (geminiUsage.day !== getUsageDay()) geminiUsage.dailyRequests = 0;
 const analysisCache = new Map(Object.entries(readJsonFile(CACHE_PATH, {})).filter(([, entry]) => entry.expiresAt > Date.now()));
 const analysisInFlight = new Map();
-const GEMINI_TIMEOUT_MS = 90000;
 const SUMMARY_DIRECT_LIMIT = 18000;
 const SUMMARY_CHUNK_SIZE = 6000;
 const SUMMARY_CHUNKS_PER_REQUEST = 2;
 const MAX_CONTEXT_CHUNKS = 6;
-const MAX_GEMINI_RETRIES = 2;
 const MAX_GEMINI_CONCURRENCY = 1;
 let activeGeminiRequests = 0;
 let lastGeminiRequestAt = 0;
 const geminiWaiters = [];
-app.get("/api/health", (_req, res) => res.json({ status: "ok", app: "TECHNOVALENS API", workspaceAuth: { version: 2, method: "session-cookie" }, storage:{readOnly:storageReadOnly,cacheExpirationEnabled:Boolean(localCache?.enabled)} }));
+app.get("/api/health", (_req, res) => res.json({ status: "ok", app: "TECHNOVALENS API", workspaceAuth: { version: 2, method: "session-cookie" }, ai: aiStatus, storage:{readOnly:storageReadOnly,cacheExpirationEnabled:Boolean(localCache?.enabled)} }));
 app.get("/api/usage", (_req, res) => {
   rollUsageDay();
   res.json({
@@ -394,7 +386,7 @@ function sendSse(res, event, data) {
 }
 
 function acquireGeminiSlot(signal) {
-  if (signal?.aborted) return Promise.reject(Object.assign(new Error("Analysis was cancelled."), { name: "AbortError", status: 499 }));
+  if (signal?.aborted) return Promise.reject(signal.reason);
   if (activeGeminiRequests < MAX_GEMINI_CONCURRENCY) {
     activeGeminiRequests++;
     return Promise.resolve();
@@ -409,7 +401,7 @@ function acquireGeminiSlot(signal) {
       clearTimeout(waiter.timer);
       const index = geminiWaiters.indexOf(waiter);
       if (index >= 0) geminiWaiters.splice(index, 1);
-      reject(Object.assign(new Error("Analysis was cancelled."), { name: "AbortError", status: 499 }));
+      reject(signal.reason);
     }
     geminiWaiters.push(waiter);
     waiter.timer = setTimeout(() => {
@@ -433,7 +425,7 @@ async function withGeminiSlot(operation, signal) {
   await acquireGeminiSlot(signal);
   try {
     const waitMs = Math.max(0, lastGeminiRequestAt + GEMINI_MIN_INTERVAL_MS - Date.now());
-    if (waitMs) await waitBeforeRetry(waitMs, signal);
+    if (waitMs) await waitForGeminiPacing(waitMs, signal);
     return await operation();
   }
   finally { releaseGeminiSlot(); }
@@ -459,7 +451,7 @@ function reserveGeminiRequest(prompt, model) {
   }
   geminiUsage.dailyRequests++;
   geminiUsage.totalRequests++;
-  if (model === FALLBACK_GEMINI_MODEL) geminiUsage.fallbackRequests++;
+  if (isFallbackModel(model)) geminiUsage.fallbackRequests++;
   else geminiUsage.primaryRequests++;
   geminiUsage.estimatedInputTokens += Math.ceil(prompt.length / 4);
   lastGeminiRequestAt = Date.now();
@@ -468,7 +460,7 @@ function reserveGeminiRequest(prompt, model) {
 
 function recordGeminiSuccess(response, model) {
   geminiUsage.successfulRequests++;
-  if (model === FALLBACK_GEMINI_MODEL) geminiUsage.fallbackSuccesses++;
+  if (isFallbackModel(model)) geminiUsage.fallbackSuccesses++;
   else geminiUsage.primarySuccesses++;
   const metadata = response?.usageMetadata || {};
   geminiUsage.reportedInputTokens += Number(metadata.promptTokenCount || 0);
@@ -477,13 +469,14 @@ function recordGeminiSuccess(response, model) {
   persistUsage();
 }
 
-function waitBeforeRetry(delayMs, signal) {
-  if (signal?.aborted) return Promise.reject(Object.assign(new Error("Analysis was cancelled."), { name: "AbortError", status: 499 }));
+function waitForGeminiPacing(delayMs, signal) {
+  if (signal?.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, delayMs);
     function abort() {
       clearTimeout(timer);
-      reject(Object.assign(new Error("Analysis was cancelled."), { name: "AbortError", status: 499 }));
+      signal.removeEventListener("abort", abort);
+      reject(signal.reason);
     }
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
@@ -687,7 +680,7 @@ const publicConversation=conversation=>{const {ownerHash,...visible}=conversatio
 app.get("/api/conversations", async (req, res) => {
   try {
     const conversations = await conversationStore.list(req.ownerHash);
-    res.json(conversations.filter(ownsConversation).map(item=>({...publicConversation(item),documentAvailable:Boolean(getDocument(item.fileId))})));
+    res.json(conversations.filter(ownsConversation).map(item=>({...publicConversation(item),documentAvailable:item.fileId===null||Boolean(getDocument(item.fileId))})));
   } catch (error) {
     console.error("Conversation list error:", error);
     res.status(500).json({ error: "Could not load conversations." });
@@ -699,13 +692,13 @@ app.post("/api/conversations", async (req, res) => {
     const fileId = req.body?.fileId;
     const document = getDocument(fileId);
 
-    if (!document) {
+    if (fileId !== null && !document) {
       return res.status(404).json({ error: "Uploaded file not found." });
     }
 
     const conversation = await conversationStore.create(
       fileId,
-      req.body?.title || document.name,
+      req.body?.title || document?.name || 'TechnoVaLens AI chat',
       req.ownerHash
     );
 
@@ -723,7 +716,7 @@ app.get("/api/conversations/:id", async (req, res) => {
     if (!ownsConversation(conversation)) {
       return res.status(404).json({ code:'CONVERSATION_UNAVAILABLE',error: "This saved conversation is unavailable in this workspace. Its history has not been replaced. Select another conversation or restore the original storage backup." });
     }
-    const documentAvailable=Boolean(getDocument(conversation.fileId));
+    const documentAvailable=conversation.fileId===null||Boolean(getDocument(conversation.fileId));
     res.json({...publicConversation(conversation),documentAvailable,...(!documentAvailable?{recoveryMessage:'Your saved messages are preserved, but the associated file is unavailable. Restore its original storage backup to continue this chat. Re-uploading creates a new file and conversation.'}:{})});
   } catch (error) {
     console.error("Conversation retrieval error:", error);
@@ -738,8 +731,9 @@ app.post("/api/conversations/:id/messages", async (req, res) => {
     if (!ownsConversation(conversation)) {
       return res.status(404).json({ error: "Conversation not found." });
     }
-    if(!getDocument(conversation.fileId))return res.status(409).json({code:'DOCUMENT_UNAVAILABLE',error:'Saved messages are available, but the original file must be restored before continuing this conversation.'});
-    if(req.body?.fileId&&req.body.fileId!==conversation.fileId)return res.status(409).json({error:'This message belongs to a different file. Reopen the intended conversation.'});
+    const document = getDocument(conversation.fileId);
+    if(conversation.fileId!==null&&!document)return res.status(409).json({code:'DOCUMENT_UNAVAILABLE',error:'Saved messages are available, but the original file must be restored before continuing this conversation.'});
+    if(req.body?.fileId!==undefined&&req.body.fileId!==conversation.fileId)return res.status(409).json({error:'This message belongs to a different file. Reopen the intended conversation.'});
 
     const { role, text } = req.body || {};
 
@@ -754,9 +748,11 @@ app.post("/api/conversations/:id/messages", async (req, res) => {
       });
     }
 
+    const requestedSheet = req.body.selectedSheet;
+    const selectedSheet = role==='user' && document?.sheets?.some(sheet=>sheet.name===requestedSheet) ? requestedSheet : null;
     const message = await conversationStore.append(
       req.params.id,
-      { ...req.body, role, text: text.trim() },req.ownerHash
+      { ...req.body, role, text: text.trim(), selectedSheet },req.ownerHash
     );
 
     if (!message) {
@@ -869,190 +865,42 @@ app.delete("/api/files/:id", async (req, res) => {
   await conversationStore.deleteForFile(req.params.id,req.ownerHash);
   res.json({ status: "removed" });
 });
-const gemini = GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: GEMINI_API_KEY,
-      httpOptions: {
-        timeout: GEMINI_TIMEOUT_MS,
-        retryOptions: { attempts: 1 },
-        ...(GEMINI_API_BASE_URL ? { baseUrl: GEMINI_API_BASE_URL } : {})
-      }
-    })
-  : null;
-
-
-
-function safeProviderMessage(message, prompt) {
-  if (!message) return null;
-  let safe = message;
-  // Provider diagnostics must not accidentally echo submitted document/question text.
-  const safeTerms = new Set(prompt.match(/[\p{L}\p{N}]{3,}/gu) || []);
-  const genericTerms = new Set(["the", "and", "for", "you", "are", "this", "that", "with", "from", "only", "use", "not", "add", "facts", "source", "question", "answer", "please", "try", "again"]);
-  for (const term of safeTerms) {
-    if (genericTerms.has(term.toLocaleLowerCase())) continue;
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    safe = safe.replace(new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "giu"), "[request content redacted]");
+const generateWithGemini = createGeminiRouter({
+  client: GEMINI_API_KEY ? createGeminiClient(GEMINI_API_KEY, GEMINI_API_BASE_URL) : null,
+  config: aiConfig,
+  schedule: withGeminiSlot,
+  onStart: (request, model) => reserveGeminiRequest(request.contents[0].parts[0].text, model),
+  onSuccess: recordGeminiSuccess,
+  onFailure(error) {
+    if (error.appBudgetExceeded || error.geminiQueueTimeout) return;
+    const status = getHttpStatus(error);
+    if (status === 429) geminiUsage.rateLimitErrors++;
+    if (status === 503) geminiUsage.unavailableErrors++;
+    persistUsage();
   }
-  const promptFragments = new Set();
-  for (let i = 0; i <= prompt.length - 48; i += 16) promptFragments.add(prompt.slice(i, i + 48));
-  for (const fragment of promptFragments) safe = safe.replaceAll(fragment, "[request text redacted]");
-  return safe.replace(/(?:AIza[\w-]{30,}|Bearer\s+\S+)/gi, "[credential redacted]").slice(0, 500);
-}
+});
 
-function shouldRetryGeminiError(status, providerError, error) {
-  if (error?.geminiQueueTimeout || error?.appBudgetExceeded) return false;
-  if ([500, 503, 504].includes(status)) return true;
-  if (status !== 429) return false;
-  const message = providerError.message || "";
-  const details = JSON.stringify(providerError.body?.details || []);
-  if (/daily|per day|billing|quota exceeded/i.test(message)) return false;
-  return /retryDelay|rate.?limit|requests per|tokens per|too many requests/i.test(`${message} ${details}`);
-}
-
-
-async function askGemini(prompt, doc, options = {}) {
-  try {
-    return await askGeminiWithModel(prompt, doc, options, PRIMARY_GEMINI_MODEL);
-  } catch (primaryError) {
-    const providerError = getProviderErrorDetails(primaryError);
-    const quotaKind = classifyGeminiQuota(providerError);
-    const fallbackReason = getHttpStatus(primaryError) === 503
-      ? "primary model returned 503 UNAVAILABLE after bounded retries"
-      : quotaKind === "model-daily" ? "primary model-specific daily quota exhausted (429 RESOURCE_EXHAUSTED)" : null;
-    const canFallback = Boolean(fallbackReason)
-      && FALLBACK_GEMINI_MODEL
-      && FALLBACK_GEMINI_MODEL !== PRIMARY_GEMINI_MODEL
-      && !primaryError.appBudgetExceeded
-      && !primaryError.geminiQueueTimeout;
-    if (!canFallback) throw primaryError;
-    options.onProgress?.("Primary Gemini model unavailable; trying fallback", {
-      primaryModel: PRIMARY_GEMINI_MODEL,
-      fallbackModel: FALLBACK_GEMINI_MODEL,
-      reason: fallbackReason,
-      operationStage: options.stage
-    });
-    console.warn("Switching Gemini models:", {
-      primaryModel: PRIMARY_GEMINI_MODEL,
-      fallbackModel: FALLBACK_GEMINI_MODEL,
-      reason: fallbackReason,
-      operation: options.stage
-    });
-    try {
-      return await askGeminiWithModel(prompt, doc, options, FALLBACK_GEMINI_MODEL);
-    } catch (fallbackError) {
-      const fallbackQuota = classifyGeminiQuota(getProviderErrorDetails(fallbackError));
-      if (quotaKind === "model-daily" && fallbackQuota === "model-daily") {
-        fallbackError.geminiBothModelQuotasExhausted = true;
-        fallbackError.geminiFallbackReason = "both configured models have exhausted model-specific daily quotas";
-      }
-      throw fallbackError;
+async function askGemini(prompt, {
+  abortSignal, stage, maxOutputTokens = 1024, responseMimeType, modelTracker, chat
+} = {}) {
+  const text = chat
+    ? `${prompt}\n\nCurrent user message: ${JSON.stringify(chat.question)}${chat.history.length ? `\nEarlier conversation (context only): ${JSON.stringify(chat.history)}` : ''}`
+    : prompt;
+  const response = await generateWithGemini({
+    contents: [{ role: "user", parts: [{ text }] }],
+    config: {
+      systemInstruction: assistantInstruction(chat?.language),
+      maxOutputTokens,
+      ...(responseMimeType ? { responseMimeType } : {})
     }
-  }
+  }, { abortSignal, stage });
+  if (modelTracker) modelTracker.model = response.model;
+  return response.text;
 }
 
-async function askGeminiWithModel(prompt, doc, { abortSignal, onProgress = () => {}, stage, chunkNumber, totalChunks, maxOutputTokens = 1024, responseMimeType, modelTracker } = {}, model) {
-  if (!gemini) throw Object.assign(new Error("AI is not configured. Add GEMINI_API_KEY to backend/.env and restart the server."), { status: 503, geminiNotConfigured: true });
-  if (abortSignal?.aborted) throw Object.assign(new Error("Progress client disconnected."), { name: "AbortError", status: 499 });
-  for (let attempt = 0; attempt <= MAX_GEMINI_RETRIES; attempt++) {
-    const startedAt = Date.now();
-    try {
-      const response = await withGeminiSlot(() => {
-        reserveGeminiRequest(prompt, model);
-        return gemini.models.generateContent({
-          model,
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          config: {
-            httpOptions: { timeout: GEMINI_TIMEOUT_MS, retryOptions: { attempts: 1 } },
-            maxOutputTokens,
-            ...(responseMimeType ? { responseMimeType } : {}),
-            ...(abortSignal ? { abortSignal } : {})
-          }
-        });
-      }, abortSignal);
-      recordGeminiSuccess(response, model);
-      if (modelTracker) modelTracker.model = model;
-      console.info("Gemini request completed:", {
-        model: response.modelVersion || model,
-        requestedModel: model,
-        stage, chunkNumber, totalChunks, attempt: attempt + 1,
-        requestDurationMs: Date.now() - startedAt,
-        responseStatus: response.sdkHttpResponse?.responseInternal?.status ?? 200,
-        finishReason: response.candidates?.[0]?.finishReason ?? null,
-        promptCharacters: prompt.length
-      });
-      return response.text || "I could not find a supported answer in this file.";
-    } catch (error) {
-      const status = getHttpStatus(error);
-      const providerError = getProviderErrorDetails(error);
-      const retryable = shouldRetryGeminiError(status, providerError, error);
-      if (!error?.appBudgetExceeded && !error?.geminiQueueTimeout) {
-        if (status === 429) geminiUsage.rateLimitErrors++;
-        if (status === 503) geminiUsage.unavailableErrors++;
-        persistUsage();
-      }
-      console.warn("Gemini request failed:", {
-        model, operation: stage, chunkNumber, totalChunks, attempt: attempt + 1,
-        requestDurationMs: Date.now() - startedAt,
-        responseStatus: status,
-        providerCode: providerError.body?.code ?? null,
-        providerStatus: providerError.status,
-        providerMessage: safeProviderMessage(providerError.message, prompt),
-        errorName: error?.name || "Error",
-        errorCode: error?.code || error?.cause?.code || null,
-        activeRequests: activeGeminiRequests,
-        queuedRequests: geminiWaiters.length
-      });
-      error.geminiProviderMessage = safeProviderMessage(providerError.message, prompt);
-      if (!retryable || attempt >= MAX_GEMINI_RETRIES || abortSignal?.aborted) {
-        error.status = status || error.status;
-        error.geminiStage = stage;
-        error.geminiChunkNumber = chunkNumber;
-        error.geminiModel = model;
-        throw error;
-      }
-      const retryAfterMs = Number.parseFloat(providerError.retryDelay) * 1000 || 0;
-      const retryHeader = Number.parseFloat(error?.response?.headers?.get?.("retry-after") || error?.headers?.["retry-after"]) * 1000 || 0;
-      const delayMs = Math.max(retryAfterMs, retryHeader, 1000 * (2 ** attempt)) + Math.floor(Math.random() * 500);
-      onProgress("Retrying analysis", { operationStage: stage, chunkNumber, totalChunks, retry: attempt + 1, maxRetries: MAX_GEMINI_RETRIES, delayMs });
-      await waitBeforeRetry(delayMs, abortSignal);
-    }
-  }
-}
-
-async function summarizePdfParts(parts, doc, { abortSignal, onProgress, chunkNumber, totalChunks, depth = 0, modelTracker }) {
+async function summarizePdfParts(parts, options) {
   const prompt = `Summarize each page-numbered excerpt below in at most 70 words. Preserve key claims, names, dates, figures, caveats, and page references. Label each excerpt in the summary. Do not add information.\n\n${parts.map(part => `EXCERPT ${part.number}\n${part.text}`).join("\n\n")}`;
-  try {
-    return await askGemini(prompt, doc, {
-      abortSignal, onProgress, stage: "chunk-summarization", chunkNumber, totalChunks, maxOutputTokens: 512, modelTracker
-    });
-  } catch (error) {
-    const sourceLength = parts.reduce((size, part) => size + part.text.length, 0);
-    if (getHttpStatus(error) !== 504 || depth >= 2 || sourceLength < 2400 || abortSignal?.aborted) throw error;
-
-    onProgress("Splitting timed-out PDF chunk", { chunkNumber, totalChunks, retryDepth: depth + 1 });
-    console.warn("Splitting timed-out Gemini PDF request:", { stage: "chunk-summarization", chunkNumber, retryDepth: depth + 1, sourceCharacters: sourceLength });
-    let smallerParts;
-    if (parts.length > 1) {
-      const midpoint = Math.ceil(parts.length / 2);
-      smallerParts = [parts.slice(0, midpoint), parts.slice(midpoint)];
-    } else {
-      const source = parts[0].text;
-      const splitAt = source.lastIndexOf(" ", Math.floor(source.length / 2));
-      const boundary = splitAt > source.length * 0.35 ? splitAt : Math.floor(source.length / 2);
-      const pageHeader = source.match(/^Page \d+[^\n]*/)?.[0] || `Excerpt ${parts[0].number}`;
-      smallerParts = [
-        [{ ...parts[0], text: `${pageHeader}\n${source.slice(0, boundary).trim()}` }],
-        [{ ...parts[0], text: `${pageHeader} (continued)\n${source.slice(boundary).trim()}` }]
-      ];
-    }
-    const childSummaries = [];
-    for (let index = 0; index < smallerParts.length; index++) {
-      childSummaries.push(await summarizePdfParts(smallerParts[index], doc, {
-        abortSignal, onProgress, chunkNumber: `${chunkNumber}.${index + 1}`, totalChunks, depth: depth + 1, modelTracker
-      }));
-    }
-    return childSummaries.join("\n");
-  }
+  return askGemini(prompt, { ...options, stage: "chunk-summarization", maxOutputTokens: 512 });
 }
 
 function buildAnswerPrompt(doc, question, context) {
@@ -1066,27 +914,63 @@ function buildStructuredSpreadsheetPrompt(doc, question, context) {
 function formatStructuredSpreadsheetAnswer(text) {
   try {
     const data = JSON.parse(text);
-    const list = values => Array.isArray(values) && values.length ? values.map(value => `• ${value}`).join("\n") : "• None identified from the available data.";
-    return `Summary\n${data.summary || "No summary available."}\n\nKey insights\n${list(data.keyInsights)}\n\nTrends\n${list(data.trends)}\n\nAnomalies\n${list(data.anomalies)}\n\nRecommendations\n${list(data.recommendations)}`;
+    const list = values => Array.isArray(values) && values.length ? values.map(value => `- ${value}`).join("\n") : "None identified from the available data.";
+    return `### Summary\n${data.summary || "No summary available."}\n\n### Key insights\n${list(data.keyInsights)}\n\n### Trends\n${list(data.trends)}\n\n### Anomalies\n${list(data.anomalies)}\n\n### Recommendations\n${list(data.recommendations)}`;
   } catch { return text; }
 }
 
-async function analyzeDocument(doc, question, onProgress = () => {}, abortSignal, selectedSheet = null) {
-  const normalizedQuestion = (doc.kind === "pdf" ? normalizePdfQuestion(question) : question).trim().replace(/\s+/g, " ");
+async function calculateSpreadsheetPlan(doc, plan, signal) {
+  const results = [];
+  for (const name of plan.sheetNames) {
+    const sheet = doc.sheets.find(item => item.name === name);
+    results.push(doc.storageVersion === 2
+      ? await querySpreadsheetInWorker({
+        mode: 'chat', sheet: { ...sheet },
+        filename: path.join(documentStorePath, `${doc.fileId}.sheets`, sheet.dataFile),
+        options: { plan }
+      }, { signal })
+      : answerSheetQuestion(sheet, plan));
+  }
+  return results;
+}
+
+async function analyzeDocument({ doc, question, history, selectedSheet }, onProgress, deadline) {
+  const abortSignal = deadline.signal;
+  abortSignal.throwIfAborted();
+  const language = interpretLanguage(question, history);
+  const chat = { question, history, language };
+  if (!doc || isSocialQuestion(question)) {
+    onProgress("Preparing an answer");
+    const prompt = `GENERAL_CONVERSATION\nRespond naturally and helpfully. Workspace files are not in scope in this turn.\n\nQUESTION: ${question}`;
+    const modelTracker = {};
+    const answer = await askGemini(prompt, { abortSignal, stage: "conversation", chat, modelTracker });
+    return { answer, source: isFallbackModel(modelTracker.model) ? "gemini-fallback" : "gemini-primary" };
+  }
+  const context = contextualQuestion(doc, question, selectedSheet, history);
+  if (context.clarification) return context.clarification;
+  selectedSheet = context.selectedSheet;
+  const normalizedQuestion = (doc.kind === "pdf" ? normalizePdfQuestion(context.question) : context.question).trim().replace(/\s+/g, " ");
   if(doc.kind==='spreadsheet'){
     const plan=planSpreadsheetQuestion(doc.sheets,normalizedQuestion,{selectedSheet});
     if(plan){
       if(plan.answer)return {...plan,cached:false};
       onProgress('Calculating from complete worksheet data');
-      const results=[];
-      for(const name of plan.sheetNames){
-        const sheet=doc.sheets.find(s=>s.name===name);
-        results.push(doc.storageVersion===2?await querySpreadsheetInWorker({mode:'chat',sheet:{...sheet},filename:path.join(documentStorePath,`${doc.fileId}.sheets`,sheet.dataFile),options:{plan}},{signal:abortSignal}):answerSheetQuestion(sheet,plan));
-      }
-      if(results.length===1)return {...results[0],cached:false};
+      const results = await calculateSpreadsheetPlan(doc, plan, abortSignal);
+      if(results.length===1)return {...localizeCalculation(results[0], context, language),cached:false};
       return {answer:results.map(r=>r.answer).join('\n\n'),source:'local-spreadsheet',references:results.flatMap(r=>r.references||[]),calculations:results.map(r=>r.calculation),clarification:results.some(r=>r.clarification),cached:false};
     }
     if(/\b(how much|how many|calculate|percentage|percent|ratio|median|difference)\b/i.test(normalizedQuestion))return {answer:'Please specify the worksheet, an exact column name, and a supported calculation (count rows, sum, average, minimum, maximum, distinct values, or monthly trend). Complex expressions need explicit definitions; no figures have been guessed.',source:'local-spreadsheet',clarification:true};
+    if (context.previousQuestion) {
+      const previous = contextualQuestion(doc, context.previousQuestion, context.previousSheet, []);
+      const previousPlan = planSpreadsheetQuestion(doc.sheets, previous.question, { selectedSheet: previous.selectedSheet });
+      if (previousPlan?.sheetNames?.length === 1) {
+        const [verified] = await calculateSpreadsheetPlan(doc, previousPlan, abortSignal);
+        if (!verified.clarification && verified.calculation) {
+          chat.verifiedResult = verified.answer.slice(0, 4000);
+          selectedSheet = verified.calculation.worksheet;
+        }
+      }
+    }
     const scope=resolveWorksheetScope(doc.sheets,normalizedQuestion,selectedSheet);
     if(scope.answer)return {...scope,cached:false};
     doc={...doc,chatScope:scope,sheets:doc.sheets.filter(sheet=>scope.sheetNames.includes(sheet.name))};
@@ -1113,8 +997,10 @@ async function analyzeDocument(doc, question, onProgress = () => {}, abortSignal
     contentHash: doc.contentHash || doc.fileId,
     sheetKey,
     worksheetScope: doc.kind === 'spreadsheet' ? doc.sheets.map(sheet=>sheet.name) : null,
-    question: normalizeQuestion(normalizedQuestion),
-    models: [PRIMARY_GEMINI_MODEL, FALLBACK_GEMINI_MODEL || null],
+    question,
+    lookupQuestion: normalizeQuestion(normalizedQuestion),
+    history,
+    models: [PRIMARY_GEMINI_MODEL, aiConfig.fallbackEnabled ? FALLBACK_GEMINI_MODEL : null],
     promptVersion: PROMPT_VERSION
   })).digest("hex");
   const cached = analysisCache.get(cacheKey);
@@ -1129,30 +1015,35 @@ async function analyzeDocument(doc, question, onProgress = () => {}, abortSignal
   persistUsage();
   const existingAnalysis = analysisInFlight.get(cacheKey);
   if (existingAnalysis) {
-    console.info("Joining in-flight analysis:", { fileId: doc.fileId, questionCharacters: normalizedQuestion.length });
     onProgress("Waiting for matching analysis");
-    const result = await existingAnalysis;
+    const result = await untilAborted(abortSignal, () => existingAnalysis);
     return { ...result, cached: true };
   }
-  const analysisPromise = performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal);
+  // A shared generation has its own deadline. A reconnecting client can join it
+  // without inheriting the first subscriber's transport cancellation.
+  abortSignal.throwIfAborted();
+  const shared = aiDeadline(undefined, Math.max(1, deadline.expiresAt - Date.now()));
+  const analysisPromise = performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, shared.signal, chat)
+    .finally(() => {
+      shared.close();
+      analysisInFlight.delete(cacheKey);
+    });
   analysisInFlight.set(cacheKey, analysisPromise);
-  try { return await analysisPromise; }
-  finally { if (analysisInFlight.get(cacheKey) === analysisPromise) analysisInFlight.delete(cacheKey); }
+  return analysisPromise;
 }
 
-async function performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal) {
+async function performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal, chat) {
   try {
-    return await performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal);
+    return await performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal, chat);
   } catch (error) {
-    const pdfUnavailable=doc.kind==='pdf'&&(error.geminiNotConfigured||[401,403,429,503,504].includes(getHttpStatus(error))||error.geminiGroundingFailed);
-    if (!isDailyGeminiQuotaError(error)&&!error.appBudgetExceeded&&!pdfUnavailable) throw error;
+    const pdfUnavailable=doc.kind==='pdf'&&(error.geminiNotConfigured||[401,403,404,408,429,500,502,503,504].includes(getHttpStatus(error))||!getHttpStatus(error)||error.geminiGroundingFailed);
+    if (!isDailyGeminiQuotaError(error)&&!error.appBudgetExceeded&&!pdfUnavailable&&!error.geminiGroundingFailed) throw error;
     let localFailureReason = null;
     const answer = doc.kind === "pdf"
       ? answerPdfLocally(doc, normalizedQuestion, { forceSummary: true, onDiagnostic: info => { localFailureReason = info.failureReason; } })
-      : answerLocally(doc.sheets, normalizedQuestion);
+      : error.geminiGroundingFailed ? null : answerLocally(doc.sheets, normalizedQuestion);
     const source = doc.kind === "pdf" ? "local-pdf" : "local-spreadsheet";
     const suggestions=doc.kind==='pdf'&&classifyPdfQuestion(normalizedQuestion).intent==='information-gaps'?missingInformationSuggestions(doc):null;
-    logGeminiError(error);
     const providerMessage = error.geminiGroundingFailed ? "An additional explanation could not be verified against the document." : userFacingGeminiError(error);
     const message = `${answer || suggestions || localLimitation(doc, localFailureReason)}\n\n${providerMessage}`;
     onProgress("Completed", { source, reason:pdfUnavailable?'gemini-analysis-unavailable':'gemini-daily-limit' });
@@ -1162,7 +1053,7 @@ async function performDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProg
 }
 
 
-async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal) {
+async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, onProgress, abortSignal, chat) {
   const modelTracker = { model: null };
   onProgress("Analysing document");
   let answer;
@@ -1179,7 +1070,7 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
         onProgress("Generating summary", { completedChunks: index, totalChunks: batchCount });
         const parts = batch.map((text, offset) => ({ number: index * SUMMARY_CHUNKS_PER_REQUEST + offset + 1, text }));
         try {
-          summaries[index] = await summarizePdfParts(parts, doc, {
+          summaries[index] = await summarizePdfParts(parts, {
             abortSignal, onProgress, chunkNumber: index + 1, totalChunks: batchCount, modelTracker
           });
         }
@@ -1189,7 +1080,7 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
     };
     await Promise.all(Array.from({ length: Math.min(MAX_GEMINI_CONCURRENCY, batchCount) }, worker));
     let summaryParts = summaries.map((summary, index) => `Summary group ${index + 1}: ${summary}`);
-    while (summaryParts.join("\n\n").length > 16000) {
+    while (summaryParts.length > 1 && summaryParts.join("\n\n").length > 16000) {
       const compacted = new Array(Math.ceil(summaryParts.length / 8));
       let compactIndex = 0;
       const compactWorker = async () => {
@@ -1198,7 +1089,6 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
           const group = summaryParts.slice(index * 8, (index + 1) * 8);
           compacted[index] = await askGemini(
             `Condense these excerpt summaries into a concise factual summary. Keep important names, figures, dates, page references and caveats. Do not add facts.\n\n${group.join("\n\n")}`,
-            doc,
             { abortSignal, onProgress, stage: "summary-compaction", chunkNumber: index + 1, totalChunks: compacted.length, maxOutputTokens: 512, modelTracker }
           );
         }
@@ -1211,11 +1101,9 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
     onProgress("Generating summary", { final: true });
     answer = await askGemini(
       `Create a clear, concise overall summary of this document from the excerpt summaries below. Combine repeated points, retain important names, dates, figures and caveats, and do not introduce facts that are not stated.\n\n${combined}`,
-      doc,
-      { abortSignal, onProgress, stage: "final-synthesis", chunkNumber: 1, totalChunks: 1, maxOutputTokens: 1024, modelTracker }
+      { abortSignal, stage: "final-synthesis", maxOutputTokens: 1024, modelTracker, chat }
     );
   } else if (doc.kind === "pdf") {
-    const chunks = doc.chunks;
     if (isSummaryQuestion(normalizedQuestion)) onProgress("Generating summary");
     let selected;
     if (isSummaryQuestion(normalizedQuestion)) selected = [doc.chunks.join("\n\n").slice(0, SUMMARY_DIRECT_LIMIT)];
@@ -1223,27 +1111,28 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
     const context = `PDF ${doc.name}, ${doc.pageCount} pages. ${doc.textLength > SUMMARY_DIRECT_LIMIT ? "Relevant page excerpts are selected from the full extracted document." : ""}\n${selected.join("\n\n[... omitted pages ...]\n\n")}`;
     const structured=!isSummaryQuestion(normalizedQuestion);
     const grounded=structured?pdfAnalysisPrompt(doc,normalizedQuestion):null;
-    answer = await askGemini(grounded?.prompt||buildAnswerPrompt(doc, normalizedQuestion, context), doc, {
-      abortSignal, onProgress, stage: isSummaryQuestion(normalizedQuestion) ? "direct-pdf-summary" : "pdf-question", chunkNumber: 1, totalChunks: 1, modelTracker,
+    answer = await askGemini(grounded?.prompt||buildAnswerPrompt(doc, normalizedQuestion, context), {
+      abortSignal, stage: isSummaryQuestion(normalizedQuestion) ? "direct-pdf-summary" : "pdf-question", modelTracker, chat,
       ...(structured?{responseMimeType:'application/json'}:{})
     });
     if(structured){answer=formatPdfAnalysis(answer,grounded.evidence,{factsOnly:classifyPdfQuestion(normalizedQuestion).category==='factual'});if(!answer)throw Object.assign(new Error('PDF analysis did not pass source grounding checks.'),{geminiGroundingFailed:true});}
   } else {
     const { context: compactContext } = buildCompactSheetContext(doc.sheets, doc.chatScope?.workbookWide ? '' : normalizedQuestion);
-    const sheets = doc.sheets.map(sheet => `${sheet.name}: ${sheet.rows.length} rows`).join(", ");
-    const context = `Spreadsheet ${doc.name}; ${sheets}. The complete sheets were summarized locally; compact column statistics and up to 30 relevant rows follow.\n${compactContext}`;
+    const sheets = doc.sheets.map(sheet => `${sheet.name}: ${sheet.rowCount ?? sheet.rows.length} rows`).join(", ");
+    const context = `Spreadsheet ${doc.name}; ${sheets}. The complete sheets were summarized locally; compact column statistics and up to 30 relevant rows follow.\n${compactContext}${chat.verifiedResult ? `\nVerified calculation for the preceding question:\n${chat.verifiedResult}` : ''}`;
     const structured = /\b(comprehensive analysis|recommendations?|key insights|trends and anomalies|full analysis)\b/i.test(normalizedQuestion);
     answer = await askGemini(
       structured ? buildStructuredSpreadsheetPrompt(doc, normalizedQuestion, context) : buildAnswerPrompt(doc, normalizedQuestion, context),
-      doc,
-      { abortSignal, onProgress, stage: "spreadsheet-question", chunkNumber: 1, totalChunks: 1, maxOutputTokens: structured ? 900 : 600, modelTracker, ...(structured ? { responseMimeType: "application/json" } : {}) }
+      { abortSignal, stage: "spreadsheet-question", maxOutputTokens: structured ? 900 : 600, modelTracker, chat, ...(structured ? { responseMimeType: "application/json" } : {}) }
     );
     if (structured) answer = formatStructuredSpreadsheetAnswer(answer);
+    if (!verifiedSpreadsheetFigures(answer, context)) {
+      throw Object.assign(new Error("Spreadsheet analysis included an unverified figure."), { geminiGroundingFailed: true });
+    }
   }
   if(doc.kind==='pdf'&&!pdfAnswerUsesKnownFigures(answer,doc))throw Object.assign(new Error('PDF response contains unsupported figures or page references.'),{geminiGroundingFailed:true});
   if(doc.kind==='pdf'&&classifyPdfQuestion(normalizedQuestion).intent==='division-performance')answer = `${answerVerifiedPdfQuestion(doc,normalizedQuestion)}\n\n${answer}`;
-  const source = modelTracker.model === FALLBACK_GEMINI_MODEL && FALLBACK_GEMINI_MODEL
-    ? "gemini-fallback" : "gemini-primary";
+  const source = isFallbackModel(modelTracker.model) ? "gemini-fallback" : "gemini-primary";
   analysisCache.set(cacheKey, { answer, source, expiresAt: Date.now() + CACHE_TTL_MS });
   if (analysisCache.size > 250) {
     for (const [key, value] of analysisCache) if (value.expiresAt <= Date.now()) analysisCache.delete(key);
@@ -1253,22 +1142,6 @@ async function performGeminiDocumentAnalysis(doc, normalizedQuestion, cacheKey, 
   onProgress("Completed");
   return { answer, source, cached: false };
 }
-
-function logGeminiError(error) {
-  const status = getHttpStatus(error);
-  const providerError = getProviderErrorDetails(error);
-  console.error("Gemini API Error:", {
-    model: error?.geminiModel || PRIMARY_GEMINI_MODEL,
-    operation: error?.geminiStage || null,
-    httpStatus: status,
-    providerCode: providerError.body?.code ?? null,
-    providerStatus: providerError.status,
-    providerMessage: error?.geminiProviderMessage || safeProviderMessage(providerError.message, ""),
-    chunkNumber: error?.geminiChunkNumber || null,
-    errorName: error?.name || "GeminiError"
-  });
-}
-
 
 async function validateQuestionRequest(req, res) {
   const { fileId, question, conversationId, selectedSheet = null } = req.body || {};
@@ -1280,34 +1153,42 @@ async function validateQuestionRequest(req, res) {
     if(conversation.fileId!==fileId){res.status(409).json({error:'The selected conversation belongs to a different file. Reload that conversation before asking.'});return null;}
   }
   const doc = getDocument(fileId, { reload: true });
-  console.info("AI document lookup:", { backendInstanceId, fileId: typeof fileId === "string" ? fileId : null, mapSize: documents.size, found: Boolean(doc) });
-  if (!doc) { res.status(404).json({ error: "Uploaded file not found. Please upload it again." }); return null; }
-  if (typeof question !== "string" || !question.trim()) { res.status(400).json({ error: "Please enter a question." }); return null; }
-  if(selectedSheet!==null&&(doc.kind!=='spreadsheet'||typeof selectedSheet!=='string'||!doc.sheets.some(sheet=>sheet.name===selectedSheet))){res.status(400).json({error:'Selected worksheet is invalid for this file. Choose an existing worksheet.'});return null;}
+  if (!doc && fileId !== null) { res.status(404).json({ error: "Uploaded file not found. Please upload it again." }); return null; }
+  if (typeof question !== "string" || !question.trim() || question.length > 4000) { res.status(400).json({ error: "Please enter a question of up to 4,000 characters." }); return null; }
+  if(selectedSheet!==null&&(doc?.kind!=='spreadsheet'||typeof selectedSheet!=='string'||!doc.sheets.some(sheet=>sheet.name===selectedSheet))){res.status(400).json({error:'Selected worksheet is invalid for this file. Choose an existing worksheet.'});return null;}
   const questionId=req.body.questionId;
   if(questionId!==undefined&&!isRequestId(questionId)){res.status(400).json({error:'A valid question request ID is required.'});return null;}
-  const saved=selectedConversation?.messages?.filter(message=>message.role==='user').findLast(message=>questionId?message.id===questionId:message.text===question.trim());
+  const messages = selectedConversation?.messages || [];
+  const savedIndex = messages.findLastIndex(message => message.role==='user' && (questionId ? message.id===questionId : message.text===question.trim()));
+  const saved = messages[savedIndex];
   if(questionId&&selectedConversation&&(!saved||saved.text!==question.trim())){res.status(409).json({error:'The question request does not match the saved conversation.'});return null;}
   if(!storageReadOnly){
     try{await workspaceActivity.record(req.ownerHash,saved?`question:${conversationId}:${saved.id}`:`question:request:${fileId}:${questionId||crypto.randomUUID()}`,'question',saved?.createdAt);}
     catch{res.status(503).json({error:'Could not record the submitted question. Please retry.'});return null;}
   }
-  return { doc, question: question.trim(), selectedSheet };
+  const history = compactHistory(messages, savedIndex < 0 ? messages.length : savedIndex);
+  return { doc, question: question.trim(), selectedSheet, history };
 }
 
-app.post("/api/ai/ask", async (req, res) => {
+app.post(["/api/ai/ask", "/api/ask"], async (req, res) => {
   const request = await validateQuestionRequest(req, res);
   if (!request) return;
-  res.setTimeout(0);
+  const controller = new AbortController();
+  const cancel = () => controller.abort(Object.assign(new Error("Client disconnected."), { status: 499 }));
+  res.once("close", cancel);
+  const deadline = aiDeadline(controller.signal);
   try {
-    const result = await analyzeDocument(request.doc, request.question,undefined,undefined,request.selectedSheet);
-    res.json({ ...result, cached: Boolean(result.cached), retryable: Boolean(result.retryable) });
+    const result = await analyzeDocument(request, () => {}, deadline);
+    if (!controller.signal.aborted) res.json({ ...result, cached: Boolean(result.cached), retryable: Boolean(result.retryable) });
   }
   catch (error) {
-    logGeminiError(error);
+    if (controller.signal.aborted) return;
     const geminiStatus = getHttpStatus(error);
     const responseStatus = [400, 401, 403, 404, 408, 413, 422, 429, 500, 503, 504].includes(geminiStatus) ? geminiStatus : 502;
-    res.status(responseStatus).json({ error: userFacingGeminiError(error) });
+    res.status(responseStatus).json({ code: "AI_PROVIDER_ERROR", error: userFacingGeminiError(error) });
+  } finally {
+    deadline.close();
+    res.removeListener("close", cancel);
   }
 });
 
@@ -1316,6 +1197,8 @@ app.post("/api/ai/ask/progress", async (req, res) => {
   const request = await validateQuestionRequest(req, res);
   if (!request) return;
   const controller = new AbortController();
+  const deadline = aiDeadline(controller.signal);
+  const cancel = () => controller.abort(Object.assign(new Error("Client disconnected."), { status: 499 }));
   let clientConnected = true;
   res.status(200).set({
     "Content-Type": "text/event-stream; charset=utf-8",
@@ -1328,35 +1211,31 @@ app.post("/api/ai/ask/progress", async (req, res) => {
   const heartbeat = setInterval(() => {
     if (clientConnected && !res.destroyed && !res.writableEnded && res.writable) {
       try { res.write(": keep-alive\n\n"); }
-      catch { controller.abort(); }
+      catch { cancel(); }
     }
   }, 15000);
   res.on("close", () => {
     clientConnected = false;
     clearInterval(heartbeat);
-    if (!res.writableEnded && !controller.signal.aborted) controller.abort();
+    if (!res.writableEnded) cancel();
   });
   res.on("error", error => {
     clientConnected = false;
     clearInterval(heartbeat);
-    if (!controller.signal.aborted) controller.abort();
-    console.warn("Progress response closed with a transport error:", error.message);
+    cancel();
+    console.warn("Progress response closed with a transport error:", error.code || "transport-error");
   });
   try {
     const result = await analyzeDocument(
-      request.doc,
-      request.question,
+      request,
       (stage, detail = {}) => sendSse(res, "progress", { stage, ...detail }),
-      controller.signal,
-      request.selectedSheet
+      deadline
     );
     if (clientConnected) sendSse(res, "complete", { ...result, cached: Boolean(result.cached), retryable: Boolean(result.retryable) });
   } catch (error) {
-    if (!controller.signal.aborted) {
-      logGeminiError(error);
-      if (clientConnected) sendSse(res, "failure", { error: userFacingGeminiError(error), status: getHttpStatus(error) });
-    }
+    if (clientConnected) sendSse(res, "failure", { error: userFacingGeminiError(error), status: getHttpStatus(error) });
   } finally {
+    deadline.close();
     clearInterval(heartbeat);
     if (!res.destroyed && !res.writableEnded) res.end();
   }

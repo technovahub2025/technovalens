@@ -19,15 +19,14 @@ export function getProviderErrorDetails(error) {
     body: providerError,
     code: Number.isInteger(code) && code >= 400 && code <= 599 ? code : null,
     status: typeof providerError?.status === "string" ? providerError.status : null,
-    message: typeof providerError?.message === "string" ? providerError.message : null,
-    retryDelay: providerError?.details?.find?.(detail => /RetryInfo/.test(detail?.["@type"] || ""))?.retryDelay || null
+    message: typeof providerError?.message === "string" ? providerError.message : null
   };
 }
 
 export function classifyGeminiQuota(providerError) {
   if (providerError?.code !== 429) return null;
   const message = providerError.message || "";
-  const details = providerError.body?.details || [];
+  const details = Array.isArray(providerError.body?.details) ? providerError.body.details : [];
   const info = details.find(detail => /ErrorInfo/.test(detail?.["@type"] || "")) || {};
   const metadata = info.metadata || {};
   const quotaId = String(metadata.quotaId || metadata.quota_id || "");
@@ -53,10 +52,11 @@ export function isDailyGeminiQuotaError(error) {
 
 export function userFacingGeminiError(error) {
   const status = getHttpStatus(error);
+  if (error?.geminiBlocked) return "The AI couldn’t answer that request. Try rephrasing your question.";
   if (error?.geminiNotConfigured) return "AI is not configured. Contact the administrator.";
   if (error?.appBudgetExceeded) return "TECHNOVALENS has reached its daily Gemini safety budget. Try a locally calculated question or continue tomorrow.";
   if (error?.geminiQueueTimeout) return "The AI request waited too long in the Gemini queue. Please try again shortly.";
-  if (status === 504) return "Gemini timed out. Try a shorter PDF or ask for a more focused question.";
+  if (status === 408 || status === 504) return "Gemini timed out. Try asking a more focused question.";
   if (status === 503) return "Gemini is temporarily unavailable. Please try again shortly.";
   if (status === 429) {
     if (error?.geminiBothModelQuotasExhausted) return "The daily Gemini request quotas for both configured models are exhausted. Try again after the quota resets or use a project with available model quota.";
@@ -66,8 +66,9 @@ export function userFacingGeminiError(error) {
       : "Gemini is rate-limited. Please wait a moment and try again.";
   }
   if (status === 500) return "Gemini encountered an internal error. Please try again shortly.";
+  if (status === 502 || status === 404) return "The AI is temporarily unavailable. Please try again shortly.";
   if (status === 401) return "Gemini authentication failed. Check the backend API key configuration.";
   if (status === 403) return "Gemini access is forbidden. Check the API key permissions and model access.";
-  if (status === 400 || status === 404 || status === 422) return "Gemini rejected this request. Try a shorter question or document, and check that the configured model supports this request.";
-  return "Gemini could not analyse this file after retries. Please try again.";
+  if (status === 400 || status === 422) return "Gemini couldn’t process this request. Try a shorter or more focused question.";
+  return "The AI couldn’t complete this request. Please try again shortly.";
 }

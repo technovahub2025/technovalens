@@ -17,6 +17,7 @@ import brandEye from "./assets/technovalens-eye.png";
 import { loadConversation, initialPage } from './conversation-client.js';
 import { validateFileMetadata, validateUpload, fileDimensions } from "./api-contracts.js";
 import {useDashboard,useLocalGreeting} from './useDashboard.jsx';
+import ChatMarkdown from './ChatMarkdown.jsx';
 
 // =====================================================
 // API CONFIGURATION
@@ -32,7 +33,8 @@ const MAX_UPLOAD_SIZE = 50 * 1024 * 1024;
 // =====================================================
 
 function apiErrorMessage(error, fallback = "The request could not be completed.") {
-  const workspaceMessage = workspaceFailureMessage(error);
+  const providerFailure = error?.analysisFailed || error?.response?.data?.code === "AI_PROVIDER_ERROR";
+  const workspaceMessage = providerFailure ? "" : workspaceFailureMessage(error);
   if (workspaceMessage) return workspaceMessage;
   const response = error?.response;
   const status = error?.apiStatus || response?.status;
@@ -65,8 +67,8 @@ function apiErrorMessage(error, fallback = "The request could not be completed."
     }
   }
 
-  if (status === 504) {
-    return "Gemini timed out while analysing this file. Try a shorter PDF or a more focused question.";
+  if (status === 408 || status === 504) {
+    return message || "The AI took too long to answer. Try again or ask a more focused question.";
   }
 
   if (status === 429) {
@@ -83,11 +85,11 @@ function apiErrorMessage(error, fallback = "The request could not be completed."
   }
 
   if (status === 403) {
-    return "Backend access is forbidden. Check your API permissions.";
+    return message || "Access is forbidden for this request.";
   }
 
   if (status === 502) {
-    return "The backend could not get a response from Gemini.";
+    return message || "The AI is temporarily unavailable. Please try again shortly.";
   }
 
   if (status >= 500) {
@@ -166,7 +168,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
   const [messages, setMessages] = useState([
     {
       role: "assistant",
-      text: "Hi! Upload a PDF or spreadsheet and ask me questions about its content."
+      text: "Hi! Ask me a question or upload a spreadsheet or PDF to analyse."
     }
   ]);
 
@@ -181,6 +183,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
   const [conversations, setConversations] = useState([]);
 
   const [currentConversationId, setCurrentConversationId] = useState(null);
+  const [isGeneralChat, setIsGeneralChat] = useState(false);
 
   const [loadingWorkspace, setLoadingWorkspace] = useState(true);
   const [loadingConversation, setLoadingConversation] = useState(false);
@@ -242,7 +245,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
     const sequence = ++openSequenceRef.current;
     chatControllerRef.current?.abort();
     busyRef.current=false;setBusy(false);setProcessStage('');
-    setCurrentConversationId(null);setFileInfo(null);setPreview([]);setMessages([]);setFile(null);setQuestion('');
+    setCurrentConversationId(null);setIsGeneralChat(false);setFileInfo(null);setPreview([]);setMessages([]);setFile(null);setQuestion('');
     setLoadingConversation(true);
     setNotice("");
     setActive(options.active || 'AI Assistant');
@@ -253,6 +256,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       if (sequence !== openSequenceRef.current) return;
 
       setCurrentConversationId(chat.id);
+      setIsGeneralChat(chat.fileId === null);
       setFileInfo(document);
       setFile(null);
       setPreview(Array.isArray(document?.preview) ? document.preview : []);
@@ -467,6 +471,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       );
 
       setCurrentConversationId(data.conversationId);
+      setIsGeneralChat(false);
 
       setMessages([
         {
@@ -564,6 +569,23 @@ export default function App({authUser,onLogout,onManageRecovery}) {
   // AI QUESTION AND ANSWER
   // =====================================================
 
+  function startGeneralChat() {
+    ++openSequenceRef.current;
+    chatControllerRef.current?.abort();
+    busyRef.current = false;
+    setBusy(false);
+    setFile(null);
+    setFileInfo(null);
+    setPreview([]);
+    setCurrentConversationId(null);
+    setIsGeneralChat(true);
+    setMessages([]);
+    setQuestion('');
+    setNotice('');
+    setProcessStage('');
+    try { localStorage.removeItem(storageKey('activeConversationId')); } catch { /* Browser storage is optional. */ }
+  }
+
   async function askQuestion(e, retryRequest = null) {
     e?.preventDefault();
 
@@ -573,17 +595,14 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       retryRequest?.question || question
     ).trim();
 
-    const requestFileId =
-      retryRequest?.fileId || fileInfo?.fileId;
-
-    if (!q || !requestFileId) {
-      setNotice(
-        "Upload a PDF or spreadsheet before asking a question."
-      );
+    const requestFileId = retryRequest ? (retryRequest.fileId ?? null) : (fileInfo?.fileId ?? null);
+    if (!q) return;
+    if (requestFileId !== (fileInfo?.fileId ?? null) || (currentConversationId && !fileInfo && !isGeneralChat)) {
+      setNotice('Reopen the original conversation before asking this question.');
       return;
     }
-    if(requestFileId!==fileInfo?.fileId||!currentConversationId){setNotice('Reopen the original conversation before retrying this question.');return;}
-    const requestConversationId=currentConversationId,requestSequence=openSequenceRef.current;
+    let requestConversationId = currentConversationId;
+    const requestSequence = openSequenceRef.current;
     const requestSelectedSheet=retryRequest?(retryRequest.selectedSheet??null):selectedSheet;
     let requestQuestionId=retryRequest?(retryRequest.questionId||undefined):crypto.randomUUID();
     const controller=new AbortController();chatControllerRef.current=controller;
@@ -600,14 +619,18 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
     setQuestion("");
     setBusy(true);
-    setProcessStage("Analysing document");
+    setProcessStage("Preparing an answer");
     setActive("AI Assistant");
 
     try {
-      if (!currentConversationId) {
-        throw new Error(
-          "This document has no saved conversation yet. Reopen it from Your files and try again."
-        );
+      if (!requestConversationId) {
+        if (requestFileId) throw new Error("Reopen this document from Your files to continue its conversation.");
+        const { data } = await api.post('/conversations', { fileId: null }, { signal: controller.signal });
+        if (!stillSelected()) return;
+        requestConversationId = data.id;
+        setCurrentConversationId(data.id);
+        setIsGeneralChat(true);
+        try { localStorage.setItem(storageKey('activeConversationId'), data.id); } catch { /* Browser storage is optional. */ }
       }
 
       if (!retryRequest||requestQuestionId) {
@@ -615,7 +638,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           `/conversations/${requestConversationId}/messages`,
           {
             role: "user",
-            text: q,fileId:requestFileId,clientRequestId:requestQuestionId
+            text: q,fileId:requestFileId,clientRequestId:requestQuestionId,selectedSheet:requestSelectedSheet
           },{signal:controller.signal}
         );
         requestQuestionId=savedQuestion.data.id;
@@ -653,7 +676,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
         );
 
         if (!response.ok) {
-          if ([404, 405].includes(response.status)) {
+          if (response.status === 405 || (response.status === 404 && !response.headers.get('content-type')?.includes('application/json'))) {
             useJsonFallback = true;
           } else {
             const data = await response.json().catch(() => ({}));
@@ -710,7 +733,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
               if (eventName === "progress" && stillSelected()) {
                 setProcessStage(
-                  safeText(payload.stage, "Analysing document")
+                  safeText(payload.stage, "Preparing an answer")
                 );
               }
 
@@ -748,7 +771,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           }
 
           if (!answer) {
-            useJsonFallback = true;
+            throw new Error("The connection closed before the answer arrived. Please retry.");
           }
         }
 
@@ -761,8 +784,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           throw progressError;
         }
 
-        // Older backend or interrupted SSE connection.
-        useJsonFallback = !answer;
+        if (!answer) throw progressError;
       }
 
       // -----------------------------------------------
@@ -771,7 +793,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
       if (useJsonFallback) {
         if(!stillSelected())return;
-        setProcessStage("Analysing document");
+        setProcessStage("Preparing an answer");
 
         try {
           const { data } = await api.post(
@@ -802,7 +824,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           throw new Error(
             apiErrorMessage(
               fallbackError,
-              "Question failed. Check your AI configuration."
+              "The AI couldn’t complete this request. Please try again."
             )
           );
         }
@@ -862,7 +884,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
         role: "assistant",
         text: apiErrorMessage(
           error,
-          "Question failed. Check your AI configuration."
+          "The AI couldn’t complete this request. Please try again."
         ),
 
         retryRequest: {
@@ -881,7 +903,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
         errorMessage
       ]);
 
-      if (currentConversationId) {
+      if (requestConversationId) {
         api.post(
           `/conversations/${requestConversationId}/messages`,
           {...errorMessage,fileId:requestFileId}
@@ -934,8 +956,8 @@ export default function App({authUser,onLogout,onManageRecovery}) {
   const sourceLabels = {
     "local-pdf": "Document evidence",
     "local-spreadsheet": "Spreadsheet calculations",
-    "gemini-primary": "Document analysis",
-    "gemini-fallback": "Document analysis",
+    "gemini-primary": "AI answer",
+    "gemini-fallback": "AI answer",
     local: "Calculated locally",
     gemini: "Gemini answer"
   };
@@ -1079,7 +1101,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                 {active === "My Documents"
                   ? "Upload, organize and explore your documents."
                   : active === "AI Assistant"
-                    ? "Ask questions about your spreadsheets and PDFs."
+                      ? "Ask questions about your spreadsheets and PDFs."
                     : "Turn your spreadsheets into clear answers and actionable insights."}
               </p>
             </div>
@@ -1135,7 +1157,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
             </div>
           )}
 
-          {processStage && (
+          {processStage && !(active === "AI Assistant" && chatControllerRef.current) && (
             <div
               className="processing-status"
               role="status"
@@ -1169,16 +1191,16 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                     </div>
 
                     <div>
-                      <h3>Ask your document</h3>
+                      <h3>TechnoVaLens AI</h3>
                       <p>
-                        Ask questions about your spreadsheets and PDFs.
+                        {fileInfo ? "Ask questions about your spreadsheet or PDF." : "Ask a question or upload a spreadsheet or PDF."}
                       </p>
                     </div>
                   </div>
 
-                  <span className="status-pill">
-                    <i /> {fileInfo ? "Ready" : "Upload a file"}
-                  </span>
+                  <button type="button" className="text-button" onClick={startGeneralChat} disabled={busy || loadingWorkspace || loadingConversation || Boolean(uploadControllerRef.current)}>
+                    New chat
+                  </button>
 
                 </div>
 
@@ -1198,7 +1220,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                       <div className="bubble">
 
-                        {safeText(m.text)}
+                        {m.role === "assistant" ? <ChatMarkdown text={safeText(m.text)} /> : safeText(m.text)}
 
                         {m.source && (
                           <small className="answer-source">
@@ -1221,7 +1243,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                                 )
                               }
                             >
-                              Retry with this uploaded file
+                              {m.retryRequest.fileId ? "Retry with this uploaded file" : "Retry"}
                             </button>
                           )}
 
@@ -1230,8 +1252,9 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                   ))}
 
                   {busy && (
-                    <div className="typing">
-                      Analysing your data...
+                    <div className="typing" role="status">
+                      <span className="loading-spinner" aria-hidden="true" />
+                      {safeText(processStage, "Preparing an answer")}
                     </div>
                   )}
 
@@ -1244,12 +1267,14 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                   <input
                     value={question}
                     onChange={e => setQuestion(e.target.value)}
-                    placeholder="Ask anything about your file..."
-                    disabled={busy || loadingConversation || !fileInfo || !currentConversationId}
+                    placeholder={fileInfo ? "Ask about your file…" : "Ask TechnoVaLens AI…"}
+                    maxLength={4000}
+                    disabled={busy || loadingWorkspace || loadingConversation || Boolean(currentConversationId && !fileInfo && !isGeneralChat)}
                   />
 
                   <button
-                    disabled={busy || loadingConversation || !fileInfo || !currentConversationId}
+                    aria-label="Send question"
+                    disabled={!question.trim() || busy || loadingWorkspace || loadingConversation || Boolean(currentConversationId && !fileInfo && !isGeneralChat)}
                   >
                     <Send size={17} />
                   </button>

@@ -153,3 +153,10 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
     grid-area: 1 / 2;
   }
 }
+.chat-markdown > :is(p, h4, ol, ul, .table-wrap) { margin: 0 0 .65em; }
+.chat-markdown > :last-child { margin-bottom: 0; }
+.chat-markdown :is(ol, ul) { padding-inline-start: 1.4em; }
+.chat-markdown .table-wrap { max-width: 100%; }
+.chat-markdown .table-wrap :is(th, td) { white-space: normal; }
+.chat-markdown h4 { font-size: 1em; }
+.typing { display: flex; align-items: center; gap: 8px; }

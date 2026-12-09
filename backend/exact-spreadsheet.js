@@ -30,6 +30,12 @@ export function resolveWorksheetScope(sheets,question,selectedSheet=null) {
 
 export function planSpreadsheetQuestion(sheets,question,{selectedSheet=null}={}) {
   const q=String(question).trim();
+  if (/\b(?:what (?:percent(?:age)?)|percent(?:age)?)\s+of\s+(?:rows|records)\b/i.test(q) && /\bwhere\b/i.test(q)) {
+    const scope = resolveWorksheetScope(sheets, q, selectedSheet);
+    if (scope.answer) return scope;
+    if (scope.sheetNames.length !== 1 || /\bby\b/i.test(q)) return clarify('one worksheet and a row filter for the percentage.');
+    return { operation: 'row-percentage', question: q, ...scope };
+  }
   const requestedAggregations=[['sum',/\b(sum|total|combined)\b/i],['average',/\b(average|avg|mean)\b/i],['max',/\b(highest|maximum|max|largest)\b/i],['min',/\b(lowest|minimum|min|smallest)\b/i]].filter(([,pattern])=>pattern.test(q)).map(([operation])=>operation);
   const minmax=requestedAggregations.length===2&&requestedAggregations.includes('min')&&requestedAggregations.includes('max');
   if(requestedAggregations.length>1&&!minmax)return clarify('one calculation per question (sum, average, minimum or maximum), or minimum and maximum together.');
@@ -160,9 +166,21 @@ export function answerSheetQuestion(sheet,plan){
       reference.columns.push({name:groupedColumn,letter:letter(sheet.columns.indexOf(groupedColumn))});
     }
   }
+  else if (operation === 'row-percentage') {
+    if (!conditions.length) return clarify('a supported row filter for the percentage.');
+    const totalRows = sheet.rows.length;
+    const value = totalRows ? 100 * indices.length / totalRows : null;
+    calculation = { ...calculation, totalRows, value, unit: '%' };
+    answer = totalRows
+      ? `${format(value)}% of all rows in ${sheet.name} match the filter (${indices.length} of ${totalRows}).`
+      : `There are no data rows in ${sheet.name}, so the percentage is undefined.`;
+  }
   else if(operation==='count'){
     if(groupedColumn){const groups=new Map();for(const row of selected){const key=isBlank(row[groupedColumn])?'(blank)':String(row[groupedColumn]);groups.set(key,(groups.get(key)||0)+1);}const data=[...groups].map(([name,value])=>({name,value}));calculation={...calculation,groupColumn:groupedColumn,data};answer=`Record counts by ${groupedColumn} in ${sheet.name}: ${data.slice(0,30).map(g=>`${g.name}: ${g.value}`).join('; ')}.${data.length>30?` Showing 30 of ${data.length} groups; narrow the filter for others.`:''}`;}
-    else answer=`There are ${indices.length} data rows in ${sheet.name}.`;
+    else {
+      calculation.value = indices.length;
+      answer=`There are ${indices.length} data rows in ${sheet.name}.`;
+    }
   }
   else if(operation==='duplicates'||operation==='missing'){
     const filtered=analyzeDataset({...sheet,rows:selected,analytics:undefined});const value=operation==='duplicates'?filtered.duplicateRows:filtered.missingValues;

@@ -3,6 +3,7 @@ import './auth.test.js';
 import './auth-client.test.js';
 import './dashboard.test.js';
 import "./api-optimization.test.js";
+import "./gemini-router.test.js";
 import "./analytics-reports.test.js";
 import './pdf-report.test.js';
 import './pdf-questions.test.js';

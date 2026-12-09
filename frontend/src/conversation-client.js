@@ -2,9 +2,9 @@ import { validateFileMetadata } from './api-contracts.js';
 
 export async function loadConversation(api, id, {signal} = {}) {
   const {data:chat}=await api.get(`/conversations/${encodeURIComponent(id)}`,{signal});
-  if(!chat||chat.id!==id||typeof chat.fileId!=='string'||!Array.isArray(chat.messages))throw new Error('The saved conversation returned an inconsistent document mapping. No other chat has been substituted.');
+  if(!chat||chat.id!==id||(chat.fileId!==null&&typeof chat.fileId!=='string')||!Array.isArray(chat.messages))throw new Error('The saved conversation returned an inconsistent document mapping. No other chat has been substituted.');
   let document=null,recoveryMessage=chat.recoveryMessage||'';
-  if(chat.documentAvailable!==false){
+  if(chat.fileId!==null&&chat.documentAvailable!==false){
     try{
       const response=await api.get(`/files/${encodeURIComponent(chat.fileId)}`,{signal});
       document=validateFileMetadata(response.data);

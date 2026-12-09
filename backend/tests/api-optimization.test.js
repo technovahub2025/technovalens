@@ -29,11 +29,22 @@ const providerServer = createServer(async (req, res) => {
   try { requestBody = JSON.parse(Buffer.concat(requestParts).toString("utf8")); mock.lastPrompt = requestBody.contents?.[0]?.parts?.[0]?.text || ""; }
   catch { mock.lastPrompt = ""; }
   mock.lastMime = requestBody?.generationConfig?.responseMimeType || null;
+  if (mock.attempts) mock.attempts.push({ model: mock.lastModel, requestBody });
+  if (mock.lastModel === "gemini-3.5-flash-lite" && mock.mode === "timeout-primary") {
+    res.once("close", () => { mock.active--; });
+    return;
+  }
+  if (mock.lastModel === "gemini-3.5-flash-lite" && ["rate-primary", "missing-primary"].includes(mock.mode)) {
+    const status = mock.mode === "rate-primary" ? 429 : 404;
+    res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: status } }));
+    mock.active--;
+    return;
+  }
   if(mock.mode==='504'){res.writeHead(504,{'content-type':'application/json'}).end(JSON.stringify({error:{code:504,status:'DEADLINE_EXCEEDED',message:'Request timed out.'}}));mock.active--;return;}
   if(mock.mode==='401'){res.writeHead(401,{'content-type':'application/json'}).end(JSON.stringify({error:{code:401,status:'UNAUTHENTICATED',message:'Test authentication error.'}}));mock.active--;return;}
   if (mock.delayMs) await new Promise(resolve => setTimeout(resolve, mock.delayMs));
   const finish = () => { mock.active--; };
-  if (mock.mode === "503" || mock.mode === "503-primary" && mock.lastModel === "gemini-flash-latest") {
+  if (mock.mode === "503" || mock.mode === "503-primary" && mock.lastModel === "gemini-3.5-flash-lite") {
     res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: "Temporary mock capacity issue." } })); finish();
     return;
   }
@@ -41,7 +52,7 @@ const providerServer = createServer(async (req, res) => {
     res.writeHead(429, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: "Daily quota exceeded." } })); finish();
     return;
   }
-  if (mock.mode === "429-model-daily" && mock.lastModel === "gemini-flash-latest" || mock.mode === "429-both-daily") {
+  if (mock.mode === "429-model-daily" && mock.lastModel === "gemini-3.5-flash-lite" || mock.mode === "429-both-daily") {
     const quotaModel = mock.lastModel;
     res.writeHead(429, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: 429, status: "RESOURCE_EXHAUSTED", message: `Daily request quota exceeded for model ${quotaModel}.`, details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXCEEDED", metadata: { quotaId: "GenerateRequestsPerDayPerModel-FreeTier", quotaMetric: "generativelanguage.googleapis.com/generate_content_free_tier_requests", model: quotaModel } }] } })); finish();
     return;
@@ -58,7 +69,11 @@ const providerServer = createServer(async (req, res) => {
     res.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ error: { code: 400, status: "INVALID_ARGUMENT", message: "Invalid mock request." } })); finish();
     return;
   }
-  const generatedText = mock.lastPrompt.includes('PDF_GROUNDED_ANALYSIS')
+  const languageInstruction = requestBody?.systemInstruction?.parts?.[0]?.text || "";
+  const generatedText = mock.mode === "fabricated-figure" ? "Projected revenue is 999999 units."
+    : mock.lastPrompt.includes('GENERAL_CONVERSATION') && languageInstruction.includes('in Tamil') ? "வணக்கம்! உங்களுக்கு எப்படி உதவலாம்?"
+    : mock.lastPrompt.includes('GENERAL_CONVERSATION') && languageInstruction.includes('in Tanglish') ? "Vanakkam! Enna help venum?"
+    : mock.lastPrompt.includes('PDF_GROUNDED_ANALYSIS')
     ? JSON.stringify({sourceFacts:[],analysis:['Assess capacity and operating costs alongside the reported business performance.'],analyticalSuggestions:['Consider measuring customer retention, product profitability, marketing ROI, regional sales, cash flow and future forecasts.']})
     : mock.lastMime === "application/json"
     ? JSON.stringify({ summary: "Regional revenues differ.", keyInsights: ["North leads."], trends: [], anomalies: [], recommendations: ["Review the regional mix."] })
@@ -79,7 +94,7 @@ async function freePort() {
   return port;
 }
 
-async function startBackend({ dataDir, budget = 15, apiKey = " test-only-key " }) {
+async function startBackend({ dataDir, budget = 15, apiKey = " test-only-key ", primaryTimeoutMs = 5000 }) {
   const port = await freePort();
   const child = spawn(process.execPath, ["server.js"], {
     cwd: backendDir,
@@ -88,9 +103,11 @@ async function startBackend({ dataDir, budget = 15, apiKey = " test-only-key " }
       PORT: String(port),
       CONVERSATION_STORAGE: "file",
       GEMINI_API_KEY: apiKey,
-      GEMINI_MODEL: "gemini-flash-latest",
-      PRIMARY_GEMINI_MODEL: "gemini-flash-latest",
-      FALLBACK_GEMINI_MODEL: "gemini-3.5-flash",
+      GEMINI_PRIMARY_MODEL: "gemini-3.5-flash-lite",
+      GEMINI_FALLBACK_MODEL: "gemini-3.1-flash-lite",
+      GEMINI_FALLBACK_ENABLED: "true",
+      GEMINI_PRIMARY_TIMEOUT_MS: String(primaryTimeoutMs),
+      GEMINI_FALLBACK_TIMEOUT_MS: "5000",
       GEMINI_API_BASE_URL: `http://127.0.0.1:${providerServer.address().port}`,
       GEMINI_MIN_INTERVAL_MS: "0",
       GEMINI_DAILY_BUDGET: String(budget),
@@ -206,7 +223,7 @@ test("CSV uploads process below 50 MiB and reject files above the limit", { time
   }
 });
 
-test("Excel API caching, single-flight, 429/503 retries, local answers and persistent usage", { timeout: 120000 }, async t => {
+test("Excel API caching, single-flight, 429/503 fallback, local answers and persistent usage", { timeout: 120000 }, async t => {
   providerServer.listen(0, "127.0.0.1");
   await once(providerServer, "listening");
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "technovalens-api-"));
@@ -329,13 +346,13 @@ test("Excel API caching, single-flight, 429/503 retries, local answers and persi
     assert.equal(quotaResponse.status, 200);
     assert.equal(quotaBody.source, "local-spreadsheet");
     assert.match(quotaBody.answer, /Gemini.*quota.*exhausted/i);
-    assert.equal(mock.calls - before429, 1, "daily quota errors are not retried");
+    assert.equal(mock.calls - before429, 2, "each model is attempted once on 429");
 
     mock.mode = "429rate";
     const beforeTransient429 = mock.calls;
     const rateResponse = await ask(running.base, changed.fileId, "Interpret the sales mix by market segment.");
     assert.equal(rateResponse.status, 429);
-    assert.equal(mock.calls - beforeTransient429, 3, "transient 429 errors receive at most two retries");
+    assert.equal(mock.calls - beforeTransient429, 2, "rate limits trigger one fallback");
 
     mock.mode = "400";
     const before400 = mock.calls;
@@ -349,7 +366,7 @@ test("Excel API caching, single-flight, 429/503 retries, local answers and persi
     const unavailableBody = await unavailableResponse.json();
     assert.equal(unavailableResponse.status, 503);
     assert.match(unavailableBody.error, /temporarily unavailable/i);
-    assert.equal(mock.calls - before503, 6, "primary and fallback each receive at most two retries");
+    assert.equal(mock.calls - before503, 2, "each unavailable model is attempted once");
 
     mock.mode = "success";
     const usageBeforeRestart = await (await fetch(`${running.base}/api/usage`)).json();
@@ -363,7 +380,7 @@ test("Excel API caching, single-flight, 429/503 retries, local answers and persi
     assert.equal(usageAfterRestart.totalRequests, usageBeforeRestart.totalRequests);
     const persistedCache = await (await ask(running.base, first.fileId, aiQuestion)).json();
     assert.equal(persistedCache.cached, true);
-    assert.equal(mock.calls, before503 + 6);
+    assert.equal(mock.calls, before503 + 2);
   } finally {
     if (running) await stopBackend(running.child);
     await new Promise(resolve => providerServer.close(resolve));
@@ -535,7 +552,7 @@ test("provider daily quota returns grounded local limitation without invented an
     assert.equal(body.source, "local-pdf");
     assert.match(body.answer, /extracted PDF.*enough relevant evidence[\s\S]*Gemini.*quota.*exhausted/i);
     assert.equal(body.retryable, true);
-    assert.equal(mock.calls, 1);
+    assert.equal(mock.calls, 2);
   } finally {
     if (running) await stopBackend(running.child);
     await new Promise(resolve => providerServer.close(resolve));
@@ -687,7 +704,7 @@ test("PDF primary/fallback generation, quota routing, chunking, recovery and Exc
     const pdf = await uploadPdf(running.base);
     const primarySummary = await (await ask(running.base, pdf.fileId, "Evaluate the long term risks and competitive implications described here.")).json();
     assert.equal(primarySummary.source, "gemini-primary");
-    assert.equal(mock.callsByModel["gemini-flash-latest"], 1, "primary should answer when available");
+    assert.equal(mock.callsByModel["gemini-3.5-flash-lite"], 1, "primary should answer when available");
 
     mock.mode = "503-primary";
     const beforeFallback = { ...mock.callsByModel };
@@ -695,22 +712,22 @@ test("PDF primary/fallback generation, quota routing, chunking, recovery and Exc
     const fallbackSummary = await fallbackSummaryResponse.json();
     assert.equal(fallbackSummaryResponse.status, 200);
     assert.equal(fallbackSummary.source, "gemini-fallback");
-    assert.equal((mock.callsByModel["gemini-flash-latest"] || 0) - (beforeFallback["gemini-flash-latest"] || 0), 3, "primary gets initial attempt plus two retries");
-    assert.equal((mock.callsByModel["gemini-3.5-flash"] || 0) - (beforeFallback["gemini-3.5-flash"] || 0), 1, "fallback is attempted after primary 503 exhaustion");
+    assert.equal((mock.callsByModel["gemini-3.5-flash-lite"] || 0) - (beforeFallback["gemini-3.5-flash-lite"] || 0), 1, "the primary receives one attempt");
+    assert.equal((mock.callsByModel["gemini-3.1-flash-lite"] || 0) - (beforeFallback["gemini-3.1-flash-lite"] || 0), 1, "fallback is attempted immediately after a primary 503");
 
     mock.mode = "429-model-daily";
     const beforeDailyFallback = { ...mock.callsByModel };
     const dailyFallbackResponse = await ask(running.base, pdf.fileId, "Assess long term competitive threats after primary daily quota.");
     assert.equal(dailyFallbackResponse.status, 200, "model-specific daily quota should immediately use fallback");
-    assert.equal((mock.callsByModel["gemini-flash-latest"] || 0) - (beforeDailyFallback["gemini-flash-latest"] || 0), 1, "daily quota response should not be retried");
-    assert.equal((mock.callsByModel["gemini-3.5-flash"] || 0) - (beforeDailyFallback["gemini-3.5-flash"] || 0), 1);
+    assert.equal((mock.callsByModel["gemini-3.5-flash-lite"] || 0) - (beforeDailyFallback["gemini-3.5-flash-lite"] || 0), 1, "daily quota response should not be retried");
+    assert.equal((mock.callsByModel["gemini-3.1-flash-lite"] || 0) - (beforeDailyFallback["gemini-3.1-flash-lite"] || 0), 1);
 
     mock.mode = "429-project-daily";
     const beforeProjectQuota = mock.calls;
     const projectQuotaResponse = await ask(running.base, pdf.fileId, "Assess strategic risks with project quota exhausted.");
     assert.equal(projectQuotaResponse.status, 200);
     assert.match((await projectQuotaResponse.json()).answer, /Gemini.*quota.*exhausted/i);
-    assert.equal(mock.calls - beforeProjectQuota, 1, "project-wide quota should not trigger fallback or retries");
+    assert.equal(mock.calls - beforeProjectQuota, 2, "project-wide 429 also triggers one fallback");
 
     mock.mode = "429-both-daily";
     const beforeBothQuota = mock.calls;
@@ -723,7 +740,7 @@ test("PDF primary/fallback generation, quota routing, chunking, recovery and Exc
     const beforeQuestion = { ...mock.callsByModel };
     const pdfQuestion = await ask(running.base, pdf.fileId, "Explain the company's long term risks and opportunities.");
     assert.equal(pdfQuestion.status, 200);
-    assert.equal((mock.callsByModel["gemini-3.5-flash"] || 0) - (beforeQuestion["gemini-3.5-flash"] || 0), 1, "PDF questions use the same fallback path");
+    assert.equal((mock.callsByModel["gemini-3.1-flash-lite"] || 0) - (beforeQuestion["gemini-3.1-flash-lite"] || 0), 1, "PDF questions use the same fallback path");
 
     mock.mode = "success";
     const longText = `Large report page references. ${"Revenue increased and costs were controlled in the reporting period. ".repeat(900)}`;
@@ -741,12 +758,12 @@ test("PDF primary/fallback generation, quota routing, chunking, recovery and Exc
     const bothUnavailable = await ask(running.base, pdf.fileId, failedQuestion);
     assert.equal(bothUnavailable.status, 200);
     assert.match((await bothUnavailable.json()).answer, /Gemini is temporarily unavailable/i);
-    assert.equal(mock.calls - beforeBothFail, 6, "primary and fallback each get no more than two retries");
+    assert.equal(mock.calls - beforeBothFail, 2, "each unavailable model is attempted once");
 
     mock.mode = "success";
     const retried = await ask(running.base, pdf.fileId, failedQuestion);
     assert.equal(retried.status, 200);
-    assert.equal(mock.calls - beforeBothFail, 7, "retry reuses the retained fileId without another upload");
+    assert.equal(mock.calls - beforeBothFail, 3, "retry reuses the retained fileId without another upload");
 
     const workbook = await uploadWorkbook(running.base, [["North", 125], ["South", 90]]);
     mock.mode = "503-primary";
@@ -754,8 +771,104 @@ test("PDF primary/fallback generation, quota routing, chunking, recovery and Exc
     assert.equal(excelAnswer.status, 200);
     const excelBody = await excelAnswer.json();
     assert.equal(excelBody.source, "gemini-fallback");
-    assert.equal(mock.lastModel, "gemini-3.5-flash", "Excel AI questions also use the configured fallback");
+    assert.equal(mock.lastModel, "gemini-3.1-flash-lite", "Excel AI questions also use the configured fallback");
   } finally {
+    if (running) await stopBackend(running.child);
+    await new Promise(resolve => providerServer.close(resolve));
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("saved chat supplies bounded history and verified monthly results, with transparent Gemini fallback", { timeout: 30000 }, async () => {
+  providerServer.listen(0, "127.0.0.1");
+  await once(providerServer, "listening");
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "technovalens-dual-chat-"));
+  let running;
+  try {
+    mock.mode = "success"; mock.calls = 0; mock.callsByModel = {}; mock.delayMs = 0; mock.attempts = [];
+    running = await startBackend({ dataDir, budget: 50, primaryTimeoutMs: 300 });
+    const post = (route, body, token) => fetch(running.base + route, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...(token ? { "X-Workspace-Token": token } : {}) },
+      body: JSON.stringify(body)
+    });
+    const health = await (await fetch(running.base + "/api/health")).json();
+    assert.deepEqual(health.ai, {
+      configured: true, primaryModel: "gemini-3.5-flash-lite", fallbackModel: "gemini-3.1-flash-lite",
+      fallbackEnabled: true, primaryTimeoutMs: 300, fallbackTimeoutMs: 5000, requestTimeoutMs: 90000
+    });
+    assert.equal(mock.calls, 0);
+
+    async function submit(conversationId, fileId, question, selectedSheet = null, route = "/api/ask") {
+      const saved = await post("/api/conversations/" + conversationId + "/messages", { role: "user", text: question, fileId, selectedSheet });
+      assert.equal(saved.status, 201);
+      const { id: questionId } = await saved.json();
+      return post(route, { conversationId, fileId, question, questionId, selectedSheet });
+    }
+
+    const workbook = await uploadWorkbook(running.base, [["North", 7]], [
+      ["Monthly Sales", [["Date", "Revenue"], ["2026-01-03", 75], ["2026-01-18", 125], ["2026-02-04", 150]]]
+    ]);
+    const { conversationId, fileId } = workbook;
+    const total = await (await submit(conversationId, fileId, "What is the total revenue?", "Monthly Sales")).json();
+    assert.equal(total.calculation.value, 350);
+    const best = await (await submit(conversationId, fileId, "Which month performed best?")).json();
+    assert.match(best.answer, /2026-01.*highest monthly total.*200/);
+    const why = await (await submit(conversationId, fileId, "Why?")).json();
+    assert.match(why.answer, /2026-02 \| 150/);
+    assert.match(why.answer, /does not establish what caused/);
+    const percentage = await (await submit(conversationId, fileId, "What percentage of rows where Revenue >= 100?", "Monthly Sales")).json();
+    assert.equal(percentage.calculation.value, 100 * 2 / 3);
+    const tamil = await (await submit(conversationId, fileId, "மொத்த வருவாய் என்ன?", "Monthly Sales")).json();
+    assert.match(tamil.answer, /மொத்தம்.*350/);
+    const tanglish = await (await submit(conversationId, fileId, "Revenue motham evlo?", "Monthly Sales")).json();
+    assert.match(tanglish.answer, /motham.*350/);
+    assert.equal(mock.calls, 0);
+
+    const general = await (await post("/api/conversations", { fileId: null })).json();
+    const greeting = await (await submit(general.id, null, "வணக்கம்")).json();
+    assert.match(greeting.answer, /வணக்கம்/);
+    assert.equal(greeting.source, "gemini-primary");
+    await post("/api/conversations/" + general.id + "/messages", { role: "assistant", text: greeting.answer, fileId: null });
+    const followUp = await (await submit(general.id, null, "Enna help panna mudiyum?")).json();
+    assert.match(followUp.answer, /Vanakkam/);
+    assert.match(mock.lastPrompt, /Earlier conversation.*வணக்கம்/s);
+    assert.doesNotMatch(mock.lastPrompt, /Monthly Sales/);
+    const denied = await post("/api/ask", { conversationId: general.id, fileId: null, question: "Repeat the chat" }, "2".repeat(64));
+    assert.equal(denied.status, 404);
+
+    mock.mode = "401";
+    const beforeAuthError = mock.calls;
+    const authError = await submit(general.id, null, "Can you help me plan a review?");
+    assert.equal(authError.status, 401);
+    assert.equal((await authError.json()).code, "AI_PROVIDER_ERROR");
+    assert.equal(mock.calls - beforeAuthError, 1);
+
+    for (const [mode, prompt] of [
+      ["rate-primary", "Interpret the sales figures for leadership"],
+      ["timeout-primary", "Interpret the sales figures for the board"],
+      ["missing-primary", "Interpret the sales figures for the finance team"]
+    ]) {
+      mock.mode = mode;
+      const before = mock.attempts.length;
+      const progress = await submit(conversationId, fileId, prompt, "Monthly Sales", "/api/ai/ask/progress");
+      assert.equal(progress.status, 200);
+      const events = await progress.text();
+      assert.equal(events.match(/^event: complete$/gm)?.length, 1);
+      assert.match(events, /"source":"gemini-fallback"/);
+      assert.doesNotMatch(events, /event: failure|rate-primary|timeout-primary|missing-primary/);
+      const calls = mock.attempts.slice(before);
+      assert.deepEqual(calls.map(call => call.model), ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]);
+      assert.deepEqual(calls[0].requestBody, calls[1].requestBody);
+      assert.match(calls[0].requestBody.contents[0].parts[0].text, /What is the total revenue\?/);
+    }
+
+    mock.mode = "fabricated-figure";
+    const rejected = await (await submit(conversationId, fileId, "Interpret the sales figures for investors", "Monthly Sales")).json();
+    assert.equal(rejected.source, "local-spreadsheet");
+    assert.doesNotMatch(rejected.answer, /999999/);
+  } finally {
+    delete mock.attempts;
     if (running) await stopBackend(running.child);
     await new Promise(resolve => providerServer.close(resolve));
     await rm(dataDir, { recursive: true, force: true });

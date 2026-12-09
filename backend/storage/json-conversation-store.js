@@ -105,6 +105,7 @@ export class JsonConversationStore {
       role: input.role,
       text: input.text,
       createdAt: new Date().toISOString(),
+      ...(input.role === 'user' && typeof input.selectedSheet === 'string' ? { selectedSheet: input.selectedSheet } : {}),
 
       ...(input.source && ANSWER_SOURCES.has(input.source)
         ? { source: input.source }

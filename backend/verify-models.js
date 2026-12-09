@@ -1,6 +1,7 @@
 import dotenv from "dotenv";
-import { GoogleGenAI } from "@google/genai";
 import { fileURLToPath } from "url";
+import { createGeminiClient, geminiConfig } from "./gemini-router.js";
+import { getHttpStatus } from "./gemini-errors.js";
 
 const envPath = fileURLToPath(new URL("./.env", import.meta.url));
 dotenv.config({ path: envPath });
@@ -10,56 +11,40 @@ if (!apiKey) {
   process.exit(1);
 }
 
-const primary = process.env.PRIMARY_GEMINI_MODEL?.trim() || process.env.GEMINI_MODEL?.trim() || "gemini-flash-latest";
-const fallback = process.env.FALLBACK_GEMINI_MODEL?.trim();
-const candidates = [...new Set([primary, fallback].filter(Boolean))];
-const ai = new GoogleGenAI({ apiKey, httpOptions: { timeout: 30000, retryOptions: { attempts: 1 } } });
+const { primaryModel, fallbackModel, primaryTimeoutMs, fallbackTimeoutMs } = geminiConfig();
+const candidates = new Map([[primaryModel, primaryTimeoutMs], [fallbackModel, fallbackTimeoutMs]]);
+const ai = createGeminiClient(apiKey, process.env.GEMINI_API_BASE_URL?.trim());
+const metadataOnly = process.argv.includes("--metadata-only");
 
 function providerError(error) {
-  let body;
-  try { body = JSON.parse(error?.message || ""); } catch { /* Network and SDK errors are not always JSON. */ }
-  const detail = body?.error || {};
   return {
-    httpStatus: error?.status || detail.code || null,
-    providerStatus: detail.status || null,
-    providerMessage: String(detail.message || error?.message || "Unknown provider error").slice(0, 500)
+    httpStatus: getHttpStatus(error),
+    transportCode: error?.cause?.code || null
   };
 }
 
-let listed;
-try {
-  listed = await ai.models.list();
-} catch (error) {
-  console.error(JSON.stringify({ stage: "list-models", ...providerError(error) }));
-  process.exit(1);
-}
-const modelInfo = new Map();
-for await (const item of listed) {
-  const name = String(item.name || "").replace(/^models\//, "");
-  modelInfo.set(name, item);
-}
-
 let allVerified = true;
-for (const model of candidates) {
-  const info = modelInfo.get(model);
-  const methods = info?.supportedActions || info?.supportedGenerationMethods || [];
-  const listedForGeneration = methods.includes("generateContent");
-  if (!listedForGeneration) {
-    allVerified = false;
-    console.log(JSON.stringify({ model, listed: Boolean(info), supportsGenerateContent: false, actualTextGeneration: false }));
-    continue;
-  }
+for (const [model, timeout] of candidates) {
+  const httpOptions = { timeout, retryOptions: { attempts: 1 } };
   try {
+    if (metadataOnly) {
+      const info = await ai.models.get({ model, config: { httpOptions } });
+      const methods = info.supportedActions || info.supportedGenerationMethods || [];
+      const supportsGenerateContent = methods.includes("generateContent");
+      console.log(JSON.stringify({ model, listed: true, supportsGenerateContent }));
+      if (!supportsGenerateContent) allVerified = false;
+      continue;
+    }
     const response = await ai.models.generateContent({
       model,
       contents: "Reply with exactly OK.",
-      config: { maxOutputTokens: 8, httpOptions: { timeout: 30000, retryOptions: { attempts: 1 } } }
+      config: { maxOutputTokens: 64, httpOptions }
     });
-    console.log(JSON.stringify({ model, listed: true, supportsGenerateContent: true, actualTextGeneration: Boolean(response.text?.trim()), httpStatus: 200 }));
+    console.log(JSON.stringify({ model, actualTextGeneration: Boolean(response.text?.trim()), httpStatus: 200 }));
     if (!response.text?.trim()) allVerified = false;
   } catch (error) {
     allVerified = false;
-    console.log(JSON.stringify({ model, listed: true, supportsGenerateContent: true, actualTextGeneration: false, ...providerError(error) }));
+    console.log(JSON.stringify({ model, stage: metadataOnly ? "metadata" : "generation", ...providerError(error) }));
   }
 }
 if (!allVerified) process.exitCode = 1;
