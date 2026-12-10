@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
 import { analyzeDataset, previewDataset } from '../analytics.js';
 import { parseNumeric } from '../analytics.js';
+import { deterministicDashboardConfiguration, validateDashboardConfiguration } from '../dashboard-config.js';
 import { parseSpreadsheet, parseSpreadsheetInWorker, validateSheets } from '../spreadsheet-parser.js';
 import JSZip from 'jszip';
 import { prepareXlsx } from '../xlsx-compat.js';
@@ -144,6 +145,55 @@ test('filters update charts, numeric sorting, pagination, quality and stable sch
   assert.equal(analyzeDataset(sheet).charts.pie.reduce((n,r)=>n+r.count,0),20);
 });
 
+test('dashboard filters compose across categories, date and numeric ranges and report verified status KPIs', () => {
+  const sheet={name:'Projects',columns:['PM','Project','Status','Due Date','Budget'],rows:[
+    {PM:'Mani',Project:'Vertex',Status:'Processing','Due Date':'2026-01-10',Budget:100},
+    {PM:'Mani',Project:'Vertex',Status:'Processing','Due Date':'2026-02-10',Budget:150},
+    {PM:'Mani',Project:'Dynamic',Status:'Completed','Due Date':'2026-02-12',Budget:200},
+    {PM:'Kani',Project:'Vertex',Status:'Processing','Due Date':'2026-02-15',Budget:300},
+    {PM:'Kani',Project:'Dynamic',Status:'Processing','Due Date':'2026-03-01',Budget:400}
+  ]};
+  const options={filters:{PM:'Mani',Project:'Vertex'},dateColumn:'Due Date',dateFrom:'2026-02-01',numberColumn:'Budget',minValue:'120',maxValue:'200'};
+  const result=analyzeDataset(sheet,options);
+  assert.equal(result.rowCount,1);assert.deepEqual(result.statusCounts,[{name:'Processing',count:1}]);
+  assert.equal(result.columnStats.Budget.sum,150);
+  assert.equal(previewDataset(sheet,options).total,1);
+  assert.equal(analyzeDataset(sheet,{filters:{PM:'No one'}}).rowCount,0);
+  const byProject=analyzeDataset(sheet,{categoryColumn:'PM',categoryValue:'Mani'});
+  assert.equal(byProject.charts.bar.title,'Records by Project');
+  assert.deepEqual(byProject.charts.bar.data,[{name:'Vertex',count:2},{name:'Dynamic',count:1}]);
+});
+
+test('dashboard recommendations validate schema and chart aggregations use deterministic calculations',()=>{
+  const sheet={name:'Open Dataset',columns:['Zone','Amount','Reference'],rows:[{Zone:'East',Amount:12,Reference:'A'},{Zone:'East',Amount:18,Reference:'A'},{Zone:'West',Amount:20,Reference:'B'}]};
+  const summary=analyzeDataset(sheet),fallback=deterministicDashboardConfiguration(summary);
+  assert.ok(fallback.charts.length);assert.ok(fallback.kpis.length);
+  const guarded=validateDashboardConfiguration({title:'Amount overview',kpis:[{kind:'sum',column:'Amount',label:'Total amount'},{kind:'sum',column:'Made Up',label:'Fake'}],charts:[{id:'chart',type:'bar',groupColumn:'Zone',measureColumn:'Amount',aggregation:'sum'},{id:'bad',type:'line',dateColumn:'Zone'}],filters:[{column:'Reference',type:'category'},{column:'Amount',type:'date-range'}]},summary);
+  assert.deepEqual(guarded.kpis.map(item=>item.column),['Amount']);assert.equal(guarded.charts.length,1);assert.deepEqual(guarded.filters,[{column:'Reference',type:'category'}]);
+  const total=analyzeDataset(sheet,{groupColumn:'Zone',measureColumn:'Amount',aggregation:'sum'});
+  assert.deepEqual(total.charts.bar.data,[{name:'East',count:2,value:30},{name:'West',count:1,value:20}]);
+  assert.equal(analyzeDataset(sheet,{groupColumn:'Zone',measureColumn:'Reference',aggregation:'distinct-count'}).charts.bar.data[0].value,1);
+  assert.equal(analyzeDataset(sheet,{groupColumn:'Zone',measureColumn:'Reference',aggregation:'average'}).charts.bar.aggregation,'count');
+});
+
+test('generic dashboard configurations cover project, sales, finance, attendance, inventory and unfamiliar datasets',()=>{
+  const cases=[
+    ['project',{name:'Projects',columns:['Project','Owner','Stage','Budget','Due'],rows:[{Project:'Atlas',Owner:'Ari',Stage:'Active',Budget:120,Due:'2026-01-01'},{Project:'Beacon',Owner:'Bea',Stage:'Done',Budget:80,Due:'2026-02-01'},{Project:'Cedar',Owner:'Ari',Stage:'Active',Budget:60,Due:'2026-03-01'}]},'Project','Budget'],
+    ['sales',{name:'Transactions',columns:['Item','Region','Revenue','Booked'],rows:[{Item:'P1',Region:'East',Revenue:35,Booked:'2026-01-03'},{Item:'P2',Region:'West',Revenue:50,Booked:'2026-02-04'},{Item:'P3',Region:'East',Revenue:70,Booked:'2026-03-05'}]},'Region','Revenue'],
+    ['finance',{name:'Ledger',columns:['Account','Entry Type','Amount','Date'],rows:[{Account:'Cash', 'Entry Type':'Credit',Amount:3200,Date:'2026-01-01'},{Account:'Payroll','Entry Type':'Debit',Amount:1700,Date:'2026-01-15'},{Account:'Cash','Entry Type':'Debit',Amount:400,Date:'2026-02-01'}]},'Account','Amount'],
+    ['attendance',{name:'Attendance Log',columns:['Employee','Location','Presence','Hours','Shift Date'],rows:[{Employee:'E1',Location:'North',Presence:'Present',Hours:8,'Shift Date':'2026-03-01'},{Employee:'E2',Location:'South',Presence:'Absent',Hours:0,'Shift Date':'2026-03-01'},{Employee:'E3',Location:'North',Presence:'Present',Hours:7,'Shift Date':'2026-03-02'}]},'Location','Hours'],
+    ['inventory',{name:'Stock Ledger',columns:['SKU','Warehouse','Units','Unit Cost'],rows:[{SKU:'A-1',Warehouse:'Central',Units:12,'Unit Cost':4.5},{SKU:'B-2',Warehouse:'Harbor',Units:0,'Unit Cost':9},{SKU:'C-3',Warehouse:'Central',Units:7,'Unit Cost':2.25}]},'Warehouse','Units'],
+    ['unfamiliar',{name:'Untitled Data',columns:['Signal','Channel','Magnitude','Captured'],rows:[{Signal:'Saffron',Channel:'Arc',Magnitude:1.2,Captured:'2026-04-01'},{Signal:'Cobalt',Channel:'Loop',Magnitude:3.4,Captured:'2026-04-02'},{Signal:'Saffron',Channel:'Arc',Magnitude:2.1,Captured:'2026-04-03'}]},'Signal','Magnitude']
+  ];
+  for(const [domain,sheet,groupColumn,measureColumn] of cases){
+    const analysis=analyzeDataset(sheet),fallback=deterministicDashboardConfiguration(analysis);
+    assert.ok(analysis.rowCount>0,`${domain} records are analyzed`);assert.ok(fallback.kpis.some(item=>item.id==='records'),`${domain} receives a record KPI`);assert.ok(fallback.charts.length,`${domain} receives a chart`);
+    const recommendation=validateDashboardConfiguration({title:`${domain} overview`,kpis:[{kind:'record-count',label:'Rows'},{kind:'sum',column:measureColumn,label:`Total ${measureColumn}`}],charts:[{id:'grouped',type:'bar',groupColumn,measureColumn,aggregation:'sum'}],filters:[{column:groupColumn,type:'category'}]},analysis);
+    assert.equal(recommendation.charts[0].groupColumn,groupColumn,`${domain} grouping is schema-valid`);assert.equal(recommendation.charts[0].measureColumn,measureColumn,`${domain} measure is schema-valid`);
+    const calculated=analyzeDataset(sheet,{groupColumn,measureColumn,aggregation:'sum'});assert.equal(calculated.charts.bar.aggregation,'sum');assert.ok(calculated.charts.bar.data.length,`${domain} chart has deterministic values`);
+  }
+});
+
 test('CSV headers, empty files, duplicates, mixed types and chart coverage', async () => {
   assert.equal(parseNumeric('12%3'),null); assert.equal(parseNumeric('12 34'),null);
   assert.equal(parseNumeric('1,23'),null); assert.equal(parseNumeric('1e3'),1000);
@@ -209,6 +259,8 @@ test('workspace isolation protects uploads, analytics, reports and conversations
     for(const [sheet,column,sum] of [['Employees','Salary',1800],['Students','Score',240],['Inventory','Quantity',15]]) {
       const result=await (await request(`${pathA}?sheet=${sheet}`)).json();validateAnalysis(result);assert.equal(result.columnStats[column].sum,sum);
     }
+    const recommendations=await (await request(`${pathA}/recommendations?sheet=Sales`)).json();assert.equal(recommendations.source,'deterministic');assert.ok(recommendations.configuration.kpis.length);assert.deepEqual((await (await request(`${pathA}/recommendations?sheet=Sales`)).json()).configuration,recommendations.configuration);
+    const customized=await (await request(`${pathA}?sheet=Sales&groupColumn=Region&measureColumn=Revenue&aggregation=sum`)).json();assert.equal(customized.charts.bar.valueKey,'value');assert.deepEqual(customized.charts.bar.data,[{name:'North',count:2,value:200},{name:'South',count:2,value:50}]);
     assert.equal((await request(`${pathA}?sheet=missing`)).status,400);
     for(const endpoint of [`/api/files/${file.fileId}`,pathA,`${pathA}/preview`,`/api/reports/${file.fileId}.pdf`,`/api/reports/${file.fileId}.xlsx`,`/api/conversations/${file.conversationId}`]) assert.equal((await request(endpoint,tokenB)).status,404,endpoint);
     assert.deepEqual(await (await request('/api/files',tokenB)).json(),[]);
@@ -217,8 +269,9 @@ test('workspace isolation protects uploads, analytics, reports and conversations
     assert.equal((await request(`/api/conversations/${file.conversationId}`,tokenB,{method:'DELETE'})).status,404);
     assert.equal((await request('/api/ai/ask',tokenB,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({fileId:file.fileId,question:'How many rows?'})})).status,404);
     const preview=await (await request(`${pathA}/preview?sheet=Inventory&sort=Quantity&direction=desc&pageSize=1&page=2`)).json();validatePreview(preview);assert.equal(preview.rows[0].Quantity,0);
+    const multiselected=await (await request(`${pathA}/preview?sheet=Sales&filters%5BRegion%5D=North&filters%5BDate%5D=2026-01-01&pageSize=20`)).json();assert.equal(multiselected.total,2);
     const pdf=await request(`/api/reports/${file.fileId}.pdf?sheet=Sales`); assert.equal(pdf.status,200);assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0,5).toString(),'%PDF-');
-    const excel=await request(`/api/reports/${file.fileId}.xlsx?sheet=Sales&categoryColumn=Region&categoryValue=North`);assert.equal(excel.status,200);const wb=new ExcelJS.Workbook();await wb.xlsx.load(Buffer.from(await excel.arrayBuffer()));assert.equal(wb.getWorksheet('Selected Data').rowCount,3);
+    const excel=await request(`/api/reports/${file.fileId}.xlsx?sheet=Sales&categoryColumn=Region&categoryValue=North`);assert.equal(excel.status,200);const wb=new ExcelJS.Workbook();await wb.xlsx.load(Buffer.from(await excel.arrayBuffer()));assert.equal(wb.getWorksheet('Selected Data').rowCount,3);assert.match(String(wb.getWorksheet('Dataset Overview').getCell('B14').value),/North/);
     const csvForm=new FormData();csvForm.append('file',new Blob(['Name,Score\nA,80\nB,100\n'],{type:'text/csv'}),'scores.csv');
     const csvResponse=await request('/api/excel/upload',tokenA,{method:'POST',body:csvForm});assert.equal(csvResponse.status,200);const csv=await csvResponse.json();validateUpload(csv);
     assert.equal(csv.rowCount,2);assert.equal(csv.sheetCount,1);assert.equal(csv.totalRowCount,2);assert.equal(csv.pageCount,undefined);

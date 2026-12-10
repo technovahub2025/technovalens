@@ -141,7 +141,8 @@ if(!isMainThread){
         const stats=analyzeDataset(loaded,options);
         if(mode==='analysis'){const {filteredRows,...summary}=stats;taskResult=summary;}
         else {
-          stats.filters=Object.fromEntries(['search','categoryColumn','categoryValue'].filter(key=>options[key]).map(key=>[key,options[key]]));
+          const filterKeys=['search','categoryColumn','categoryValue','filters','dateColumn','dateFrom','dateTo','numberColumn','minValue','maxValue'];
+          stats.filters=Object.fromEntries(filterKeys.filter(key=>options[key]!==undefined&&options[key]!==''&&(key!=='filters'||options.filters&&Object.keys(options.filters).length)).map(key=>[key,options[key]]));
           const {writeExcelReport,createPdfReport}=await import('./reports.js');
           const stream=fs.createWriteStream(exportPath,{mode:0o600});
           if(mode==='xlsx')await writeExcelReport(stream,document,loaded,stats,new Date().toISOString());

@@ -69,7 +69,7 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
   if(stats.kpis?.length)cards(stats.kpis.map(kpi=>[kpi.label,formatReportValue(kpi.value,kpi.column)]));
 
   if(stats.charts.bar.data.length){
-    const data=stats.charts.bar.data,max=Math.max(...data.map(row=>row.count),1);
+    const valueKey=stats.charts.bar.valueKey||'count',data=stats.charts.bar.data,max=Math.max(...data.map(row=>row[valueKey]||0),1);
     style(9);const layouts=data.map(row=>({...row,height:Math.min(48,Math.max(24,measure(row.name,132)+6))}));
     // A whole chart moves only when it fits on a fresh page. Oversized charts
     // split by complete bars with a repeated title.
@@ -80,18 +80,19 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
       if(y+row.height>bottom){newPage();heading(`${stats.charts.bar.title} (continued)`,row.height);}
       style(9);text(row.name,left,y+3,132,{lineGap:2,height:row.height-4,ellipsis:true});
       const barLeft=left+142,barWidth=width-205;
-      pdf.roundedRect(barLeft,y+2,Math.max(1,row.count/max*barWidth),15,2).fill(colors[index%colors.length]);
-      style(9,false,'#29243a');text(number(row.count),right-55,y+3,55,{align:'right'});y+=row.height;
+      pdf.roundedRect(barLeft,y+2,Math.max(1,(row[valueKey]||0)/max*barWidth),15,2).fill(colors[index%colors.length]);
+      style(9,false,'#29243a');text(number(row[valueKey]),right-55,y+3,55,{align:'right'});y+=row.height;
     }
     y+=8;if(stats.charts.bar.omittedGroups)paragraph(`Top ${data.length} groups shown; ${number(stats.charts.bar.omittedGroups)} further groups omitted.`,{size:9});
   }
   if(stats.charts.pie.length){
-    style(9);const legend=stats.charts.pie.map(row=>({...row,label:`${row.name}: ${number(row.count)} (${(row.count/Math.max(1,stats.rowCount)*100).toFixed(1)}%)`}));
+    const valueKey=stats.charts.bar.valueKey||'count',total=stats.charts.pie.reduce((sum,row)=>sum+(row[valueKey]||0),0);
+    style(9);const legend=stats.charts.pie.map(row=>({...row,value:row[valueKey]||0,label:`${row.name}: ${number(row[valueKey])} (${((row[valueKey]||0)/Math.max(1,total)*100).toFixed(1)}%)`}));
     const heights=legend.map(row=>Math.min(42,Math.max(22,measure(row.label,width-205)+5))),chartHeight=Math.max(160,heights.reduce((a,b)=>a+b,0));
     room(chartHeight+43);heading('Category mix',chartHeight);
     const start=y,cx=left+82,cy=start+79,radius=70;let angle=-Math.PI/2,legendY=start;
     legend.forEach((row,index)=>{
-      const sweep=row.count/Math.max(1,stats.rowCount)*Math.PI*2;
+      const sweep=row.value/Math.max(1,total)*Math.PI*2;
       pdf.moveTo(cx,cy).lineTo(cx+radius*Math.cos(angle),cy+radius*Math.sin(angle));
       for(let step=1;step<=80;step++){const a=angle+sweep*step/80;pdf.lineTo(cx+radius*Math.cos(a),cy+radius*Math.sin(a));}
       pdf.closePath().fill(colors[index%colors.length]);angle+=sweep;

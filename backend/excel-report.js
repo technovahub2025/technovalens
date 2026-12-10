@@ -55,8 +55,9 @@ export function createExcelReport(doc,sheet,stats,generatedAt,{includeData=true,
     tables.push(table(groups,`ChartSource${charts.length+1}`,headers,rows,{row:sourceRow,formats:[undefined,reportNumberFormat(column||'')]}));
     charts.push({type,title,data,valueLabel,numberFormat:reportNumberFormat(column||''),categoryFormula:`'Chart Data'!$A$${sourceRow+1}:$A$${sourceRow+data.length}`,valueFormula:`'Chart Data'!$B$${sourceRow+1}:$B$${sourceRow+data.length}`});sourceRow+=data.length+3;
   };
-  addChart('bar',stats.charts.bar.title,stats.charts.bar.data.map(row=>({name:row.name,value:row.count})),'Records');
-  addChart('doughnut','Category mix',stats.charts.pie.map(row=>({name:row.name,value:row.count})),'Records');
+  const categoryValueKey=stats.charts.bar.valueKey||'count',categoryValueLabel=stats.charts.bar.measureColumn?`${stats.charts.bar.measureColumn} (${stats.charts.bar.aggregation})`:'Records';
+  addChart('bar',stats.charts.bar.title,stats.charts.bar.data.map(row=>({name:row.name,value:row[categoryValueKey]})),categoryValueLabel,stats.charts.bar.measureColumn);
+  addChart('doughnut','Category mix',stats.charts.pie.map(row=>({name:row.name,value:row[categoryValueKey]})),categoryValueLabel,stats.charts.bar.measureColumn);
   addChart('line',stats.charts.trend.title,stats.charts.trend.data.map(row=>({name:row.period,value:row.value})),stats.charts.trend.valueColumn||'Value',stats.charts.trend.valueColumn);
   if(charts.length){
     section(dashboard,cursor,'VERIFIED DATA VISUALISATIONS',12);const categorical=charts.filter(chart=>chart.type!=='line');

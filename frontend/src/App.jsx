@@ -5,18 +5,14 @@ import {
   Activity, BarChart3, Bot, ChevronDown, CircleHelp, CloudUpload,
   FileSpreadsheet, FileText, Files, LayoutDashboard,
   MessageSquareText, LogOut, Send, Settings,
-  Sparkles, Trash2, TrendingUp, Users, X
+  Sparkles, Trash2, X
 } from "lucide-react";
-import {
-  Area, AreaChart, CartesianGrid, ResponsiveContainer,
-  Tooltip, XAxis, YAxis
-} from "recharts";
 import AnalyticsReports from "./AnalyticsReports.jsx";
 import BrandLogo from "./BrandLogo.jsx";
 import brandEye from "./assets/technovalens-eye.png";
 import { loadConversation, initialPage } from './conversation-client.js';
 import { validateFileMetadata, validateUpload, fileDimensions } from "./api-contracts.js";
-import {useDashboard,useLocalGreeting} from './useDashboard.jsx';
+import {useLocalGreeting} from './useDashboard.jsx';
 import ChatMarkdown from './ChatMarkdown.jsx';
 
 // =====================================================
@@ -174,9 +170,6 @@ export default function App({authUser,onLogout,onManageRecovery}) {
   ]);
 
   const [documents, setDocuments] = useState([]);
-  const [activityDays,setActivityDays]=useState(7);
-  const [dashboardRevision,setDashboardRevision]=useState(0);
-  const dashboard=useDashboard(activityDays,dashboardRevision,active==='Dashboard');
   const greeting=useLocalGreeting();
   const [selectedWorkbookId, setSelectedWorkbookId] = useState(() => {
     try { return localStorage.getItem(storageKey('selectedWorkbookId')) || ""; } catch { return ""; }
@@ -230,7 +223,6 @@ export default function App({authUser,onLogout,onManageRecovery}) {
     files.forEach(validateFileMetadata);
     setDocuments(files);
     setConversations(chats);
-    setDashboardRevision(value=>value+1);
 
     return { files, chats };
   }
@@ -643,7 +635,6 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           },{signal:controller.signal}
         );
         requestQuestionId=savedQuestion.data.id;
-        setDashboardRevision(value=>value+1);
       }
 
       let answer = "";
@@ -925,39 +916,6 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       if(chatControllerRef.current===controller)chatControllerRef.current=null;
     }
   }
-
-  // =====================================================
-  // DASHBOARD STATISTICS
-  // =====================================================
-
-  const stats = [
-    {
-      label: "Uploaded files",
-      value: dashboard.data?.uploadedFiles??'—',
-      icon: Files,
-      change: "PDFs and spreadsheets"
-    },
-    {
-      label: "Total records",
-      value:dashboard.data?.totalRecords??'—',
-      icon: Users,
-      change:"Rows across all worksheets"
-    },
-    {
-      label: "Data columns",
-      value: dashboard.data?.dataColumns??'—',
-      icon: BarChart3,
-      change: "Sum across all worksheets"
-    },
-    {
-      label: "AI questions",
-      value: dashboard.data?.aiQuestions??'—',
-      icon: Bot,
-      change: "Submitted across your workspace"
-    }
-  ];
-
-  const chartData = dashboard.data?.activity||[];
 
   // =====================================================
   // SOURCE LABELS
@@ -1631,262 +1589,15 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
             <>
 
-              {dashboard.status==='loading'&&<p role="status">Loading dashboard…</p>}
-              {dashboard.status==='error'&&<div className="notice" role="alert">{dashboard.error}<button className="text-button" onClick={dashboard.retry}>Retry dashboard</button></div>}
-
-              <div className="stats-grid">
-
-                {stats.map(({ label, value, icon: Icon, change }) => (
-                  <div className="stat-card" key={label}>
-
-                    <div className="stat-top">
-                      <span>{label}</span>
-
-                      <div className="stat-icon">
-                        <Icon size={18} />
-                      </div>
-                    </div>
-
-                    <strong>{value}</strong>
-
-                    <small>{change}</small>
-
-                  </div>
-                ))}
-
-              </div>
-
-              <div className="dashboard-grid">
-
-                {/* ACTIVITY CHART */}
-
-                <section className="content-card chart-card">
-
-                  <div className="section-title">
-
-                    <div>
-                      <h3>Workspace activity</h3>
-                      <p>
-                        Overview of recent workspace activity
-                      </p>
-                    </div>
-
-                    <select className="period-button" aria-label="Activity date range" value={activityDays} onChange={event=>setActivityDays(Number(event.target.value))}>
-                      {[7,30,90].map(days=><option key={days} value={days}>Last {days} days</option>)}
-                    </select>
-
-                  </div>
-
-                  <div className="chart-area">
-
-                    {dashboard.status!=='success'?<div className="empty-state" role="status">{dashboard.status==='loading'?'Loading activity…':'Activity unavailable'}</div>:!dashboard.data.hasActivity?<div className="empty-state">No activity yet</div>:<ResponsiveContainer
-                      width="100%"
-                      height="100%"
-                    >
-
-                      <AreaChart data={chartData}>
-
-                        <defs>
-                          <linearGradient
-                            id="purpleFill"
-                            x1="0"
-                            y1="0"
-                            x2="0"
-                            y2="1"
-                          >
-                            <stop
-                              offset="0%"
-                              stopColor="#8B5CF6"
-                              stopOpacity={0.2}
-                            />
-
-                            <stop
-                              offset="100%"
-                              stopColor="#8B5CF6"
-                              stopOpacity={0}
-                            />
-                          </linearGradient>
-                        </defs>
-
-                        <CartesianGrid
-                          stroke="#F0EDF7"
-                          vertical={false}
-                        />
-
-                        <XAxis
-                          dataKey="name"
-                          axisLine={false}
-                          tickLine={false}
-                          tick={{
-                            fill: "#9691A5",
-                            fontSize: 13
-                          }}
-                        />
-
-                        <YAxis
-                          allowDecimals={false}
-                          axisLine={false}
-                          tickLine={false}
-                          tick={{
-                            fill: "#9691A5",
-                            fontSize: 13
-                          }}
-                        />
-
-                        <Tooltip labelFormatter={(_label,payload)=>payload?.[0]?.payload?.date||''} formatter={value=>[value,'Uploads + AI questions']}/>
-
-                        <Area
-                          type="monotone"
-                          dataKey="value"
-                          stroke="#8052D6"
-                          strokeWidth={2.5}
-                          fill="url(#purpleFill)"
-                        />
-
-                      </AreaChart>
-
-                    </ResponsiveContainer>}
-
-                  </div>
-
-                </section>
-
-                {/* QUICK ACTIONS */}
-
-                <section className="content-card quick-card">
-
-                  <div className="section-title">
-
-                    <div>
-                      <h3>Quick actions</h3>
-                      <p>Jump back into your workflow</p>
-                    </div>
-
-                  </div>
-
-                  <button onClick={() => setActive("My Documents")}>
-
-                    <div className="quick-icon">
-                      <CloudUpload />
-                    </div>
-
-                    <div>
-                      <b>Upload a file</b>
-                      <small>Add a PDF or spreadsheet</small>
-                    </div>
-
-                    <span>→</span>
-
-                  </button>
-
-                  <button onClick={() => setActive("AI Assistant")}>
-
-                    <div className="quick-icon">
-                      <Bot />
-                    </div>
-
-                    <div>
-                      <b>Ask AI about data</b>
-                      <small>Get answers in seconds</small>
-                    </div>
-
-                    <span>→</span>
-
-                  </button>
-
-                  <button onClick={() => setActive("Reports")}>
-
-                    <div className="quick-icon">
-                      <TrendingUp />
-                    </div>
-
-                    <div>
-                      <b>View reports</b>
-                      <small>Explore data insights</small>
-                    </div>
-
-                    <span>→</span>
-
-                  </button>
-
-                </section>
-
-              </div>
-
-              {/* RECENT FILE */}
-
-              <section className="content-card recent-card">
-
-                <div className="section-title">
-
-                  <div>
-                    <h3>Recent files</h3>
-                    <p>
-                      Your latest uploaded document or spreadsheet
-                    </p>
-                  </div>
-
-                  <button
-                    className="text-button"
-                    onClick={() => setActive("My Documents")}
-                  >
-                    View all
-                  </button>
-
-                </div>
-
-                {dashboard.status!=='success'?<div className="empty-state">{dashboard.status==='loading'?'Loading recent files…':'Recent files unavailable'}</div>:dashboard.data.recentFiles.length ? dashboard.data.recentFiles.map(recentFile=>(
-
-                  <div className="file-row" key={recentFile.fileId}>
-
-                    <div className="file-symbol">
-                      {recentFile.kind === "pdf"
-                        ? <FileText />
-                        : <FileSpreadsheet />}
-                    </div>
-
-                    <div className="file-meta">
-
-                      <b>{safeText(recentFile.fileName)}</b>
-
-                      <small>
-                        {fileDimensions(recentFile)}
-                      </small>
-
-                    </div>
-
-                    <span className="file-status">
-                      Ready
-                    </span>
-
-                  </div>
-
-                )) : (
-
-                  <div className="empty-state">
-
-                    <div className="empty-icon">
-                      <FileText size={25} />
-                    </div>
-
-                    <b>No files yet</b>
-
-                    <p>
-                      Upload a PDF or spreadsheet to explore its content.
-                    </p>
-
-                    <button
-                      className="secondary-button"
-                      onClick={() => inputRef.current?.click()}
-                    >
-                      Browse files
-                    </button>
-
-                  </div>
-
-                )}
-
-              </section>
+              <AnalyticsReports
+                page="Dashboard"
+                files={documents}
+                selectedId={selectedWorkbookId}
+                onSelect={id => {
+                  setSelectedWorkbookId(id);
+                  try { localStorage.setItem(storageKey('selectedWorkbookId'), id); } catch { /* Storage may be disabled. */ }
+                }}
+              />
 
             </>
 
