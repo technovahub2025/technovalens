@@ -9,7 +9,7 @@ import { defaultVisuals, normalizeVisual, VisualBuilder, VisualCard } from "./Vi
 const number=value=>value==null?"—":new Intl.NumberFormat("en",{maximumFractionDigits:2}).format(value);
 const read=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))||fallback;}catch{return fallback;}};
 const save=(key,value)=>{try{localStorage.setItem(key,JSON.stringify(value));}catch{/* Browser storage is optional. */}};
-const emptyControls=sheet=>({sheet,search:"",categoryColumn:"",categoryValue:"",filters:{},dateColumn:"",dateFrom:"",dateTo:"",numberColumn:"",minValue:"",maxValue:"",groupColumn:"",measureColumn:"",aggregation:"count",chartType:"bar",visibleKpis:null,visibleCharts:null,customized:false,visuals:null});
+const emptyControls=sheet=>({sheet,search:"",categoryColumn:"",categoryValue:"",filters:{},dateColumn:"",dateFrom:"",dateTo:"",numberColumn:"",minValue:"",maxValue:"",groupColumn:"",measureColumn:"",aggregation:"count",chartType:"bar",visibleKpis:null,visibleCharts:null,customized:false,visuals:null,showManual:false,autoWindows:{}});
 function loadControls(fileKey,sheet){return {...emptyControls(sheet),...read(`${fileKey}.${encodeURIComponent(sheet)}`,read(fileKey,{})),sheet};}
 function filterPayload(controls){return {search:controls.search,categoryColumn:controls.categoryColumn,categoryValue:controls.categoryValue,filters:controls.filters,dateColumn:controls.dateColumn,dateFrom:controls.dateFrom,dateTo:controls.dateTo,numberColumn:controls.numberColumn,minValue:controls.minValue,maxValue:controls.maxValue};}
 function measureColumns(summary){return summary.types.numeric.filter(column=>!['identifier','serial-number','revision'].includes(summary.roles?.[column]));}
@@ -69,8 +69,10 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
   const visibleKpis=controls.visibleKpis||(summary?recommendedIds(validRecommendation?.configuration,summary):[]);
   const visuals=activeSchema?.columns.length?(controls.visuals||defaultVisuals(activeSchema,controls)).map(item=>normalizeVisual(item,activeSchema)):[];
   const activeVisual=Math.min(active,Math.max(0,visuals.length-1));
-  const chartKey=JSON.stringify(visuals);
+  const chartKey=JSON.stringify({automatic:true,visuals:controls.showManual?visuals:[],windows:controls.autoWindows});
   const renderedCharts=chartResult?.filterKey===queryKey&&chartResult?.chartKey===chartKey?chartResult:null;
+  const autoKpis=renderedCharts?.kpis||[];
+  const manualKpis=controls.showManual?availableKpis.filter(item=>visibleKpis.includes(item.id)&&!autoKpis.some(card=>card.label===item.label)):[];
   const insightKey=`${workbook.fileId}:${queryKey}`;
 
   useEffect(()=>{
@@ -119,8 +121,8 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
     if(filterKey!==queryKey||!activeSchema?.columns.length)return undefined;
     const controller=new AbortController();
     const timer=setTimeout(()=>{
-      api.post(`/analytics/${workbook.fileId}/visuals`,{filters,visuals:JSON.parse(chartKey)},{params:{sheet},signal:controller.signal})
-        .then(({data})=>setChartResult({filterKey:queryKey,chartKey,visuals:data.visuals}))
+      api.post(`/analytics/${workbook.fileId}/visuals`,{filters,...JSON.parse(chartKey)},{params:{sheet},signal:controller.signal})
+        .then(({data})=>setChartResult({filterKey:queryKey,chartKey,visuals:data.visuals,kpis:data.kpis}))
         .catch(err=>{if(!axios.isCancel(err))setChartResult({filterKey:queryKey,chartKey,error:workspaceFailureMessage(err)||err.response?.data?.error||err.message||'Could not calculate the visualizations.'});});
     },100);
     return()=>{clearTimeout(timer);controller.abort();};
@@ -131,15 +133,15 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
   },[insightKey]);
 
   function updateFilters(patch){
-    setControls(previous=>({...previous,...patch,visuals:previous.visuals?.map(visual=>({...visual,page:1,seriesPage:1}))||null}));
+    setControls(previous=>({...previous,...patch,autoWindows:{},visuals:previous.visuals?.map(visual=>({...visual,page:1,seriesPage:1}))||null}));
     setPageNo(1);
   }
   function updateVisual(index,visual){
-    setControls(previous=>({...previous,visuals:visuals.map((item,position)=>position===index?normalizeVisual(visual,activeSchema):item)}));
+    setControls(previous=>({...previous,showManual:true,visuals:visuals.map((item,position)=>position===index?normalizeVisual(visual,activeSchema):item)}));
   }
   function addVisual(){
     const created=normalizeVisual({type:'bar',groupColumn:visuals[activeVisual]?.groupColumn},activeSchema);
-    setControls(previous=>({...previous,visuals:[...visuals,created]}));setActive(visuals.length);
+    setControls(previous=>({...previous,showManual:true,visuals:[...visuals,created]}));setActive(visuals.length);
   }
   function removeVisual(){
     setControls(previous=>({...previous,visuals:visuals.filter((_,index)=>index!==activeVisual)}));setActive(Math.max(0,activeVisual-1));
@@ -152,6 +154,14 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
   }
   function changeSheet(next){
     setControls(loadControls(fileKey,next));setSort('');setPageNo(1);setActive(0);setAiInsights(null);
+  }
+  function pageVisual(visual,index,patch){
+    if(visual.purpose){
+      setControls(previous=>({...previous,autoWindows:{...previous.autoWindows,[visual.purpose]:{...previous.autoWindows[visual.purpose],...patch}}}));
+      return;
+    }
+    const manualIndex=index-renderedCharts.visuals.filter(chart=>chart.purpose).length;
+    updateVisual(manualIndex,{...visuals[manualIndex],...patch});
   }
   function setChartFilter(column,row){
     if(row.date){
@@ -167,7 +177,7 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
     try{
       const url=`/reports/${workbook.fileId}.${format}`;
       const response=format==='pdf'
-        ?await api.post(url,{filters,visuals,kpis:availableKpis.filter(item=>visibleKpis.includes(item.id)).map(item=>item.id)},{params:{sheet},responseType:'blob'})
+        ?await api.post(url,{filters,...JSON.parse(chartKey),kpis:manualKpis.map(item=>item.id)},{params:{sheet},responseType:'blob'})
         :await api.get(url,{params:analysisParams,responseType:'blob'});
       const blobUrl=URL.createObjectURL(response.data),link=document.createElement('a');
       link.href=blobUrl;link.download=`${workbook.fileName.replace(/\.[^.]+$/,'')}-report.${format}`;
@@ -205,9 +215,14 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
       </div>
     </div>
     <div className="insight-fileline"><FileSpreadsheet size={16}/><b>{workbook.fileName}</b><CalendarDays size={15}/><span>{isReport&&summary?`Generated ${new Date(summary.generatedAt).toLocaleString()}`:`Uploaded ${new Date(workbook.uploadedAt).toLocaleDateString()}`}</span><span className="analysis-status" role="status">{pending?<><LoaderCircle size={14} className="insight-spinner"/> Updating results…</>:error?'Needs attention':'Analysis ready'}</span></div>
-    <VisualBuilder schema={activeSchema} visuals={visuals} active={activeVisual} onActive={setActive} onChange={updateVisual} onAdd={addVisual} onRemove={removeVisual}>
+    <section className="insight-card analysis-filters">
       <FilterControls controls={controls} summary={activeSchema} update={updateFilters} summaryCount={pending?null:summary?.rowCount} totalCount={activeSchema?.totalRowCount}/>
-    </VisualBuilder>
+    </section>
+    <details className="quality-details advanced-visuals">
+      <summary>Advanced chart customization</summary>
+      <label className="manual-chart-toggle"><input type="checkbox" checked={controls.showManual} onChange={event=>setControls(previous=>({...previous,showManual:event.target.checked}))}/> Show manual charts alongside automatic charts</label>
+      <VisualBuilder schema={activeSchema} visuals={visuals} active={activeVisual} onActive={setActive} onChange={updateVisual} onAdd={addVisual} onRemove={removeVisual}/>
+    </details>
     {!isReport&&customizing&&summary&&activeSchema&&<section className="insight-card customize-card"><div className="insight-card-title"><div><h2>Dashboard settings</h2><p>Choose KPI cards for this worksheet.</p></div></div>
       <div className="customize-options"><fieldset><legend>Visible KPI cards</legend>{availableKpis.map(item=><label key={item.id}><input type="checkbox" checked={visibleKpis.includes(item.id)} onChange={e=>setControls(previous=>({...previous,visibleKpis:e.target.checked?[...visibleKpis,item.id]:visibleKpis.filter(id=>id!==item.id)}))}/>{item.label}</label>)}</fieldset></div>
       <div className="customize-footer"><button className="insight-button" onClick={restoreDefault}>Restore recommended dashboard</button></div>
@@ -216,10 +231,13 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
     {pending&&<div className="insight-loading" role="status"><LoaderCircle className="insight-spinner" size={24}/><span>Recalculating verified worksheet results…</span></div>}
     {summary&&!pending&&<>
       {!summary.rowCount&&<div className="insight-empty compact-empty"><h2>{summary.totalRowCount?'No matching records':'This worksheet has no data rows'}</h2><p>{summary.totalRowCount?'Remove a filter or reset all filters to see records.':'Choose another worksheet or upload a workbook with data rows.'}</p></div>}
-      <section className="insight-kpis">{availableKpis.filter(item=>visibleKpis.includes(item.id)).map(item=><Kpi key={item.id} {...item} value={typeof item.value==='number'?number(item.value):item.value}/>)}</section>
+      {(autoKpis.length>0||manualKpis.length>0)&&<section className="insight-kpis">
+        {autoKpis.map(card=><Kpi key={card.label} {...card} tint="violet" icon={<Activity/>} value={typeof card.value==='number'?number(card.value):card.value}/>)}
+        {manualKpis.map(item=><Kpi key={item.id} {...item} value={typeof item.value==='number'?number(item.value):item.value}/>)}
+      </section>}
       {!!visuals.length&&!renderedCharts&&<div className="insight-loading" role="status"><LoaderCircle className="insight-spinner" size={20}/> Updating visualizations…</div>}
       {!!renderedCharts?.visuals?.length&&<section className="visual-grid" aria-label="Worksheet visualizations">
-        {renderedCharts.visuals.map((visual,index)=><VisualCard key={index} visual={visual} onFilter={setChartFilter} onPage={page=>updateVisual(index,{...visuals[index],page})} onSeriesPage={seriesPage=>updateVisual(index,{...visuals[index],page:1,seriesPage})}/>)}
+        {renderedCharts.visuals.map((visual,index)=><VisualCard key={visual.purpose||index} visual={visual} onFilter={setChartFilter} onPage={page=>pageVisual(visual,index,{page})} onSeriesPage={seriesPage=>pageVisual(visual,index,{page:1,seriesPage})}/>)}
       </section>}
       <section className="insight-card report-findings">
         <div className="insight-card-title"><div><h2>Business insights</h2><p>Verified findings from the current filters</p></div><button className="insight-button" disabled={aiBusy||!summary.rowCount} onClick={generateInsights}><Sparkles size={15}/>{aiBusy?'Generating…':'Generate AI insights'}</button></div>

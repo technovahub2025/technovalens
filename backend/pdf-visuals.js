@@ -46,7 +46,7 @@ function cartesian(pdf,visual,layout) {
   ]):rows.flatMap(row=>row.values.filter(value=>value!==null));
   const [min,max]=extent(values,!scatter);
   const [minX,maxX]=scatter?extent(rows.map(row=>row.x)):[0,1];
-  const x0=left+(horizontal?106:54),x1=left+width-12,y0=y+8,y1=y+height-31;
+  const x0=left+(horizontal?106:54),x1=left+width-(horizontal?35:12),y0=y+17,y1=y+height-31;
   const span=x1-x0,rise=y1-y0,band=(horizontal?rise:span)/rows.length;
   const scale=(value,low,high)=> (value/2-low/2)/(high/2-low/2);
   const px=value=>x0+scale(value,horizontal?min:minX,horizontal?max:maxX)*span;
@@ -84,13 +84,22 @@ function cartesian(pdf,visual,layout) {
     rows.forEach((row,index)=>{
       let positive=0,negative=0;
       row.values.forEach((value,seriesIndex)=>{
-        if(!value)return;
+        if(value==null||(stacked&&value===0))return;
         const start=stacked?(value<0?negative:positive):0;
         const end=start+value;
         if(stacked){if(value<0)negative=end;else positive=end;}
         const offset=index*band+(band-slot*count)/2+(stacked?0:seriesIndex*slot)+gap/2;
-        if(horizontal)pdf.rect(Math.min(px(start),px(end)),y0+offset,Math.abs(px(end)-px(start)),thickness).fill(color(seriesIndex));
-        else pdf.rect(x0+offset,Math.min(py(start),py(end)),thickness,Math.abs(py(end)-py(start))).fill(color(seriesIndex));
+        if(horizontal){
+          if(value)pdf.rect(Math.min(px(start),px(end)),y0+offset,Math.abs(px(end)-px(start)),thickness).fill(color(seriesIndex));
+          style(8,true,'#443253');
+          text(visualNumber(value),value<0?Math.max(left,px(end)-44):px(end)+3,y0+offset+thickness/2-4,41,{align:value<0?'right':'left',height:11});
+        }else{
+          if(value)pdf.rect(x0+offset,Math.min(py(start),py(end)),thickness,Math.abs(py(end)-py(start))).fill(color(seriesIndex));
+          style(8,true,stacked?'#fff':'#443253');
+          const labelY=stacked?(py(start)+py(end))/2-4:value<0?py(end)+2:py(end)-12;
+          const labelWidth=Math.min(55,Math.max(14,slot));
+          text(visualNumber(value),x0+offset+(thickness-labelWidth)/2,labelY,labelWidth,{align:'center',height:11});
+        }
       });
     });
   }else{
@@ -119,6 +128,7 @@ export function drawReportVisual(pdf,visual,layout) {
 }
 
 export function visualCaption(visual) {
-  return [names[visual.type],`Group / X-axis: ${visual.groupColumn}`,`Measure / Y-axis: ${visual.measureLabel}`,visual.compareColumn&&`Legend: ${visual.compareColumn}`,
+  const pie=visual.type==='pie'||visual.type==='donut',horizontal=visual.type==='horizontal-bar';
+  return [names[visual.type],`${pie?'Group by':'X-axis'}: ${horizontal?visual.measureLabel:visual.groupColumn}`,`${pie?'Measure':'Y-axis'}: ${horizontal?visual.groupColumn:visual.measureLabel}`,visual.compareColumn&&`Legend: ${visual.compareColumn}`,
     visual.totalPages>1&&`Data page ${visual.page} of ${visual.totalPages}`,visual.seriesPages>1&&`Legend page ${visual.seriesPage} of ${visual.seriesPages}`].filter(Boolean).join('  |  ');
 }

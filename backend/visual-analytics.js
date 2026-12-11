@@ -20,7 +20,12 @@ export function visualRequest(sheet, body) {
     aggregation: visual?.aggregation, compareColumn: visual?.compareColumn, page: visual?.page, seriesPage: visual?.seriesPage
   }));
   const kpis = Array.isArray(request.kpis)?request.kpis.filter(id=>typeof id==='string'):[];
-  return {...filters, visuals, visualKpis:kpis};
+  const automatic=request.automatic===true;
+  const windows=Object.fromEntries(['primary','distribution','comparison','trend'].map(key=>{
+    const window=request.windows?.[key];
+    return [key,{page:window?.page,seriesPage:window?.seriesPage}];
+  }));
+  return {...filters, visuals, automatic, windows, visualKpis:kpis};
 }
 
 function dimension(value,type) {
@@ -74,9 +79,12 @@ function calculateVisual(rows,types,config) {
   const groupColumn=config.groupColumn,measureColumn=config.measureColumn||'';
   const compareColumn=isCircular(type)||!types.has(config.compareColumn)||config.compareColumn===groupColumn?'':config.compareColumn;
   const aggregation=type==='scatter'?'raw':Object.hasOwn(aggregationLabels,config.aggregation)?config.aggregation:'count';
-  const measureLabel=type==='scatter'?measureColumn:measureColumn?`${aggregationLabels[aggregation]} of ${measureColumn}`:'Count of records';
-  const title=type==='scatter'?`${measureColumn} vs. ${groupColumn}`:`${measureLabel} by ${groupColumn}`;
-  const base={type,groupColumn,measureColumn,compareColumn,aggregation,measureLabel,title};
+  const measureLabel=config.recordLabel||(type==='scatter'?measureColumn:measureColumn?`${aggregationLabels[aggregation]} of ${measureColumn}`:'Count of records');
+  const title=compareColumn&&config.purpose==='primary'?`${groupColumn} vs ${compareColumn}`:
+    config.purpose==='distribution'?`${groupColumn} distribution`:
+    config.purpose==='trend'?`Matching records over time by ${groupColumn}`:
+    type==='scatter'?`${measureColumn} vs. ${groupColumn}`:`${measureLabel} by ${groupColumn}`;
+  const base={type,groupColumn,measureColumn,compareColumn,aggregation,measureLabel,title,purpose:config.purpose};
   const unavailable=message=>({...base,rows:[],series:[],message});
   if(!types.has(groupColumn))return unavailable('Choose a worksheet column for the X-axis.');
   if(type==='scatter'&&(types.get(groupColumn)!=='numeric'||types.get(measureColumn)!=='numeric'))return unavailable('Choose two numerical axes for a scatter chart.');
@@ -106,6 +114,7 @@ function calculateVisual(rows,types,config) {
 
   for(const row of rows){
     const item=dimension(row[groupColumn],groupType),key=seriesFor(row);
+    if(config.purpose==='trend'&&!item.date)continue;
     if(!groups.has(item.key))groups.set(item.key,{...item,buckets:new Map()});
     const buckets=groups.get(item.key).buckets;
     if(!buckets.has(key))buckets.set(key,{count:0,sum:0,min:Infinity,max:-Infinity,distinct:aggregation==='distinct-count'?new Set():null});
@@ -128,17 +137,100 @@ function calculateVisual(rows,types,config) {
   return {...base,...resultWindow(window,series),rows:window.items.map(toRow)};
 }
 
-export function calculateVisuals(sheet, options, stats) {
-  const types=sheet.analytics?.types||stats?.types||analyzeDataset(sheet).types;
-  const typeMap=new Map(Object.entries(types).flatMap(([type,columns])=>columns.map(column=>[column,type])));
+function comparableCategories(types,schema,rows,excluded) {
+  const roles=schema.roles||{};
+  const priority=[...new Set([schema.statusColumn,...types.get('category'),...types.get('text')])];
+  const result=[];
+  for(const column of priority){
+    if(!column||excluded.has(column)||['identifier','serial-number','revision','free-text'].includes(roles[column]))continue;
+    const values=new Set();
+    for(const row of rows){
+      if(!isBlank(row[column]))values.add(String(row[column]));
+      if(values.size>12)break;
+    }
+    if(values.size>=2&&values.size<=12)result.push({column,size:values.size});
+    if(result.length>=8)break;
+  }
+  return result;
+}
+
+function samePartition(rows,first,second) {
+  if(first.size!==second.size)return false;
+  const forward=new Map(),reverse=new Map();
+  for(const row of rows){
+    const a=isBlank(row[first.column])?null:String(row[first.column]);
+    const b=isBlank(row[second.column])?null:String(row[second.column]);
+    if((forward.has(a)&&forward.get(a)!==b)||(reverse.has(b)&&reverse.get(b)!==a))return false;
+    forward.set(a,b);reverse.set(b,a);
+  }
+  return true;
+}
+
+function automaticCharts(sheet,schema,rows,options) {
+  if(!rows.length)return [];
+  const types=new Map(Object.entries(schema.types));
+  const exact=new Map(Object.entries(options.filters));
+  if(options.categoryValue&&sheet.columns.includes(options.categoryColumn)&&!exact.has(options.categoryColumn))exact.set(options.categoryColumn,options.categoryValue);
+  const dimensions=sheet.columns.filter(column=>exact.has(column));
+  const ranked=dimensions.filter(column=>!types.get('date').includes(column));
+  const dateBound=options.dateFrom||options.dateTo;
+  const numberBound=(options.minValue||options.maxValue)&&types.get('numeric').includes(options.numberColumn)?options.numberColumn:'';
+  const candidates=comparableCategories(types,schema,rows,new Set(dimensions));
+  const dates=[...new Set([dateBound&&options.dateColumn,...types.get('date')])].filter(column=>types.get('date').includes(column));
+  const trend=dates.find(column=>{
+    let first;
+    for(const row of rows){
+      const day=normalizeCalendarDate(row[column]);
+      if(!day)continue;
+      if(first&&day!==first)return true;
+      first=day;
+    }
+    return false;
+  });
+  // The rightmost selected worksheet dimension goes on the X-axis. The
+  // preceding dimension becomes the legend, independent of filter click order.
+  const selectedGroup=ranked.at(-1)||dimensions.at(-1);
+  const compareColumn=ranked.at(-2);
+  const fallback=dateBound&&types.get('date').includes(options.dateColumn)?options.dateColumn:sheet.columns[0];
+  const groupColumn=selectedGroup||numberBound||candidates[0]?.column||(!trend?fallback:'');
+  const recordLabel=compareColumn?`${dimension(exact.get(compareColumn)).label} Record Count`:undefined;
+  const primary=candidates.find(item=>item.column===groupColumn);
+  const alternatives=candidates.filter(item=>item!==primary&&(!primary||!samePartition(rows,primary,item)));
+  const [distribution]=alternatives;
+  const comparison=alternatives.find(item=>item!==distribution&&!samePartition(rows,distribution,item));
+  const plans=[
+    groupColumn&&{purpose:'primary',type:'bar',groupColumn,compareColumn,recordLabel},
+    distribution&&{purpose:'distribution',type:'donut',groupColumn:distribution.column},
+    comparison&&{purpose:'comparison',type:'bar',groupColumn:comparison.column},
+    trend&&trend!==groupColumn&&{purpose:'trend',type:'line',groupColumn:trend}
+  ];
+  return plans.filter(Boolean).map(plan=>({...plan,...options.windows?.[plan.purpose]}));
+}
+
+export function calculateVisualView(sheet, options, stats) {
+  const schema=sheet.analytics?.types?sheet.analytics:stats||analyzeDataset(sheet);
+  const typeMap=new Map(Object.entries(schema.types).flatMap(([type,columns])=>columns.map(column=>[column,type])));
   const rows=stats?.filteredRows||filterDataset(sheet,options);
-  return options.visuals.map(config=>calculateVisual(rows,typeMap,config));
+  const auto=options.automatic?automaticCharts(sheet,schema,rows,options):[];
+  const filterLabels=describeVisualFilters(options);
+  const visuals=[...auto,...options.visuals].map(config=>({...calculateVisual(rows,typeMap,config),filterLabels}));
+  const distribution=visuals.find(visual=>visual.purpose==='distribution'||visual.purpose==='comparison');
+  const kpis=[
+    {label:'Matching records',value:rows.length},
+    {label:'Share of worksheet',value:new Intl.NumberFormat('en',{style:'percent',maximumFractionDigits:2}).format(sheet.rows.length?rows.length/sheet.rows.length:0)},
+    distribution&&{label:`Groups by ${distribution.groupColumn}`,value:distribution.total}
+  ].filter(Boolean);
+  return {visuals,kpis};
+}
+
+export function calculateVisuals(sheet,options,stats) {
+  return calculateVisualView(sheet,options,stats).visuals;
 }
 
 export function describeVisualFilters(options) {
-  const labels=Object.entries(options.filters||{}).map(([column,value])=>`${column}: ${value}`);
+  const labels=Object.entries(options.filters||{}).filter(([,value])=>typeof value==='string'&&value!=='').map(([column,value])=>`${column}: ${value.trim()||'(blank)'}`);
   if(options.search?.trim())labels.push(`Search: ${options.search.trim()}`);
-  if(options.categoryColumn&&options.categoryValue)labels.push(`${options.categoryColumn}: ${options.categoryValue}`);
+  if(options.categoryColumn&&options.categoryValue)labels.push(`${options.categoryColumn}: ${options.categoryValue.trim()||'(blank)'}`);
   for(const [column,from,to,format] of [
     [options.dateColumn,options.dateFrom,options.dateTo,value=>{const day=normalizeCalendarDate(value);return day?calendarLabel(day):value;}],
     [options.numberColumn,options.minValue,options.maxValue,String]
@@ -164,4 +256,11 @@ export function visualReportKpis(stats,ids) {
     ])cards.set(`${id}:${column}`,{label:`${label} ${column}`,value,column});
   }
   return ids.map(id=>cards.get(id)).filter(Boolean);
+}
+
+export function populateVisualReport(sheet,options,stats) {
+  const view=calculateVisualView(sheet,options,stats);
+  const manual=visualReportKpis(stats,options.visualKpis);
+  stats.visuals=view.visuals;
+  stats.kpis=options.automatic?[...view.kpis,...manual.filter(card=>!view.kpis.some(auto=>auto.label===card.label))]:manual;
 }

@@ -30,7 +30,7 @@ import {createAuthentication} from './auth.js';
 import {authenticationProxyHops,authenticationOrigins} from './auth-config.js';
 import {WorkspaceActivityStore,dashboardSummary} from './dashboard.js';
 import {isRequestId} from './conversation-message.js';
-import {calculateVisuals, visualReportKpis, visualRequest} from './visual-analytics.js';
+import {calculateVisualView, populateVisualReport, visualRequest} from './visual-analytics.js';
 
 // Resolve the backend .env from this file, regardless of the directory used to start Node.
 const envPath = fileURLToPath(new URL("./.env", import.meta.url));
@@ -820,10 +820,10 @@ app.post('/api/analytics/:id/visuals', async (req,res,next)=>{
   try{
     const request=getSheetRequest(req,res,{loadRows:false});if(!request)return;
     const options=visualRequest(request.sheet,req.body);
-    const visuals=request.doc.storageVersion===2
+    const view=request.doc.storageVersion===2
       ?await sheetTask(req,res,request,'visuals',undefined,options)
-      :calculateVisuals(request.sheet,options);
-    res.json({visuals});
+      :calculateVisualView(request.sheet,options);
+    res.json(view);
   }catch(error){next(error);}
 });
 app.get('/api/analytics/:id/recommendations',async(req,res,next)=>{
@@ -910,8 +910,7 @@ async function downloadPdfReport(req,res,next) {
       const {createPdfReport}=await import('./reports.js');
       const stats=reportStats(sheet,options);
       if(Array.isArray(options.visuals)){
-        stats.visuals=calculateVisuals(sheet,options,stats);
-        stats.kpis=visualReportKpis(stats,options.visualKpis);
+        populateVisualReport(sheet,options,stats);
         stats.aiInsights=options.aiInsights;
       }
       const pdf=createPdfReport(doc,sheet,stats,new Date().toISOString());

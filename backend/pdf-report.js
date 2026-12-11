@@ -80,14 +80,15 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
       const height=visual.type==='horizontal-bar'?Math.max(185,visual.rows.length*15+39):circular?185:196;
       const hasValues=visual.rows.some(row=>scatter||row.values.some(value=>value!==null));
       const drawable=hasValues&&!visual.message;
-      room(drawable?height+73+(visual.compareColumn?15*visual.series.length:0):90);
+      room(drawable?height+73+(visual.filterLabels?.length?16:0)+(visual.compareColumn?15*visual.series.length:0):90);
       heading(visual.title,30);
       paragraph(visualCaption(visual),{size:9});
+      if(visual.filterLabels?.length)paragraph(visual.filterLabels.join('  |  '),{size:9});
       if(!drawable){paragraph(visual.message||'No matching values for this chart.');continue;}
       if(visual.compareColumn){
         for(const [index,label] of visual.series.entries()){
           room(16);pdf.circle(left+4,y+5,3).fill(visualColors[index]);style(9);
-          text(label,left+13,y,width-13,{height:13,ellipsis:true});y+=15;
+          text(`${visual.compareColumn} — ${label}`,left+13,y,width-13,{height:13,ellipsis:true});y+=15;
         }
       }
       room(height);drawReportVisual(pdf,visual,{left,y,width,height,text,style});y+=height+8;

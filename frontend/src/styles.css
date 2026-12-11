@@ -211,6 +211,14 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 .visual-window{display:flex;align-items:center;gap:5px}
 .visual-window button{width:26px;height:25px;padding:0}
 .visual-empty{margin:16px 0;color:#6c6178;font-size:14px}
+.analysis-filters .visual-filters{margin:0;padding:0;border:0}
+.advanced-visuals .visual-builder{margin-top:12px}
+.manual-chart-toggle{display:flex;align-items:center;gap:8px;color:#554961;font-size:14px}
+.manual-chart-toggle input{accent-color:#8052d6}
+.visual-axis-names{display:flex;flex-wrap:wrap;gap:5px 16px;color:#5d5368;font-size:13px;margin:0 0 8px}
+.visual-axis-names b{margin-right:5px;color:#453259}
+.visual-filter-caption{color:#645675;font-size:13px;line-height:1.4;margin:0 0 10px}
+.visual-bar-value{font-size:11px;font-weight:700;pointer-events:none}
 .customize-options{grid-template-columns:minmax(0,1fr)}
 @media(max-width:1050px){.visual-grid{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:550px){.visual-builder .insight-card-title{align-items:flex-start;flex-wrap:wrap;gap:8px}.visual-picker .remove-visual{margin-left:0}.visual-pie{grid-template-columns:minmax(0,1fr);gap:0}.visual-pie-legend{margin:0 0 12px}}

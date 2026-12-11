@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {analyzeDataset} from '../analytics.js';
-import {calculateVisuals,visualRequest} from '../visual-analytics.js';
+import {calculateVisuals,calculateVisualView,populateVisualReport,visualRequest} from '../visual-analytics.js';
 
 const sheet={
   name:'Inventory',
@@ -59,4 +59,46 @@ test('scatter plots use compatible coordinate pairs and page legends independent
   assert.equal(visual.totalPages,2);
   assert.equal(visual.seriesPages,3);
   assert.deepEqual(visual.rows.at(-1).values,[0,0,0,1]);
+});
+
+test('active categorical filters produce a relationship, distinct supporting charts and report parity',()=>{
+  const rows=[
+    ['West','Ari','New','Inbound','2026-02-01'],
+    ['West','Ari','New','Outbound','2026-02-05'],
+    ['West','Ari','Sent','Outbound','2026-02-07'],
+    ['West','Bea','Sent','Outbound','2026-02-07'],
+    ['East','Ari','New','Inbound','2026-02-10']
+  ];
+  const columns=['Territory','Coordinator','State','Channel','Logged'];
+  const dataset={name:'Fulfillment',columns,rows:rows.map(row=>Object.fromEntries(columns.map((column,index)=>[column,row[index]])))};
+  const options=visualRequest(dataset,{automatic:true,filters:{filters:{Coordinator:'Ari',Territory:'West'}}});
+  const result=calculateVisualView(dataset,options);
+  assert.deepEqual(result.visuals.map(chart=>chart.purpose),['primary','distribution','comparison','trend']);
+  const primary=result.visuals[0];
+  assert.equal(primary.title,'Coordinator vs Territory');
+  assert.equal(primary.groupColumn,'Coordinator');
+  assert.equal(primary.measureLabel,'West Record Count');
+  assert.deepEqual(primary.series,['West']);
+  assert.deepEqual(primary.filterLabels,['Territory: West','Coordinator: Ari']);
+  assert.deepEqual(primary.rows.map(row=>[row.label,...row.values]),[['Ari',3]]);
+  assert.deepEqual(result.visuals[3].rows.map(row=>row.label),['1 Feb 2026','5 Feb 2026','7 Feb 2026']);
+  assert.deepEqual(result.kpis.slice(0,2),[{label:'Matching records',value:3},{label:'Share of worksheet',value:'60%'}]);
+  const report=analyzeDataset(dataset,options);
+  populateVisualReport(dataset,options,report);
+  assert.deepEqual(report.visuals,result.visuals);
+  assert.deepEqual(report.kpis,result.kpis);
+});
+
+test('automatic charts skip empty and redundant distributions and retain optional manual visuals',()=>{
+  const dataset={name:'Catalog',columns:['Family','Class','Code'],rows:[
+    {Family:'Tools',Class:'Hand',Code:'X'},
+    {Family:'Parts',Class:'Supply',Code:'X'},
+    {Family:'Tools',Class:'Hand',Code:'X'}
+  ]};
+  const manual={type:'bar',groupColumn:'Code'};
+  const options=visualRequest(dataset,{automatic:true,filters:{categoryColumn:'Code',categoryValue:'X'},visuals:[manual]});
+  const result=calculateVisualView(dataset,options);
+  assert.deepEqual(result.visuals.map(chart=>chart.purpose),['primary','distribution',undefined]);
+  const noMatches=visualRequest(dataset,{automatic:true,filters:{filters:{Code:'Unknown'}}});
+  assert.deepEqual(calculateVisualView(dataset,noMatches).visuals,[]);
 });

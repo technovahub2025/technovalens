@@ -5,7 +5,7 @@ import { Worker, isMainThread, parentPort, workerData } from 'node:worker_thread
 import { streamSpreadsheet, readStoredRows } from './xlsx-stream.js';
 import { analyzeDataset, hashWorkbook, previewDataset } from './analytics.js';
 import { createParserTimings } from './parser-timings.js';
-import { calculateVisuals, visualReportKpis } from './visual-analytics.js';
+import { calculateVisualView, populateVisualReport } from './visual-analytics.js';
 
 const RESULT_TYPE = 'technovalens:spreadsheet-result:v1';
 const PROGRESS_TYPE = 'technovalens:spreadsheet-progress:v1';
@@ -137,7 +137,7 @@ if(!isMainThread){
       const loaded={...sheet,rows};
       let taskResult;
       if(mode==='preview')taskResult=previewDataset(loaded,options);
-      else if(mode==='visuals')taskResult=calculateVisuals(loaded,options);
+      else if(mode==='visuals')taskResult=calculateVisualView(loaded,options);
       else if(mode==='chat'){const {answerSheetQuestion}=await import('./exact-spreadsheet.js');taskResult=answerSheetQuestion(loaded,options.plan);}
       else {
         const stats=analyzeDataset(loaded,options);
@@ -146,8 +146,7 @@ if(!isMainThread){
           const filterKeys=['search','categoryColumn','categoryValue','filters','dateColumn','dateFrom','dateTo','numberColumn','minValue','maxValue'];
           stats.filters=Object.fromEntries(filterKeys.filter(key=>options[key]!==undefined&&options[key]!==''&&(key!=='filters'||options.filters&&Object.keys(options.filters).length)).map(key=>[key,options[key]]));
           if(mode==='pdf'&&Array.isArray(options.visuals)){
-            stats.visuals=calculateVisuals(loaded,options,stats);
-            stats.kpis=visualReportKpis(stats,options.visualKpis);
+            populateVisualReport(loaded,options,stats);
             stats.aiInsights=options.aiInsights;
           }
           const {writeExcelReport,createPdfReport}=await import('./reports.js');

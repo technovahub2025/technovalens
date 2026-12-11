@@ -1,4 +1,4 @@
-import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis } from 'recharts';
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, LabelList, Line, LineChart, Pie, PieChart, ResponsiveContainer, Scatter, ScatterChart, Tooltip, XAxis, YAxis } from 'recharts';
 import { BarChart3, ChevronLeft, ChevronRight, Plus, Trash2 } from 'lucide-react';
 
 export const visualTypes = {
@@ -49,7 +49,7 @@ function SelectField({label,value,onChange,children,disabled}) {
   return <label className="visual-field">{label}<select value={value} onChange={event=>onChange(event.target.value)} disabled={disabled}>{children}</select></label>;
 }
 
-export function VisualBuilder({schema,visuals,active,onActive,onChange,onAdd,onRemove,children}) {
+export function VisualBuilder({schema,visuals,active,onActive,onChange,onAdd,onRemove}) {
   const visual=visuals[active],numeric=schema?.types.numeric||[],columns=schema?.columns||[];
   const scatter=visual?.type==='scatter',pie=circular(visual?.type);
   const update=patch=>onChange(active,{...visual,...patch,page:1,seriesPage:1});
@@ -77,20 +77,31 @@ export function VisualBuilder({schema,visuals,active,onActive,onChange,onAdd,onR
         <SelectField label="Compare by / Legend" value={visual.compareColumn} disabled={pie} onChange={compareColumn=>update({compareColumn})}><option value="">{pie?'Single series':'None'}</option>{options(columns.filter(column=>column!==visual.groupColumn))}</SelectField>
       </div>
     </>}
-    {children}
   </section>;
 }
+
+const legendLabel=(visual,label)=>visual.compareColumn?`${visual.compareColumn} — ${label}`:label||visual.measureLabel;
 
 function ChartTooltip({active,payload,visual}) {
   if(!active||!payload?.length)return null;
   const point=payload[0].payload;
   const scatter=visual.type==='scatter',pie=circular(visual.type);
   return <div className="visual-tooltip">
-    <b>{scatter?(visual.series[point.series]||'Record'):point.label}</b>
+    <b>{scatter?(visual.series[point.series]?legendLabel(visual,visual.series[point.series]):'Record'):`${visual.groupColumn}: ${point.label}`}</b>
     {scatter?<><span>{visual.groupColumn} <strong>{format(point.x)}</strong></span><span>{visual.measureLabel} <strong>{format(point.y)}</strong></span></>:
       pie?<span>{visual.measureLabel} <strong>{format(point.values[0])} ({format(point.percent)}%)</strong></span>:
-        point.values.map((value,index)=><span key={index}><i style={{background:colors[index]}}/>{visual.series[index]||visual.measureLabel}<strong>{format(value)}</strong></span>)}
+        point.values.map((value,index)=><span key={index}><i style={{background:colors[index]}}/>{legendLabel(visual,visual.series[index])}<strong>{format(value)}</strong></span>)}
   </div>;
+}
+
+function BarValue({x,y,width,height,value,horizontal,stacked}) {
+  if(value==null||!Number.isFinite(x)||!Number.isFinite(y)||(stacked&&value===0))return null;
+  const startX=Math.min(x,x+width),startY=Math.min(y,y+height);
+  const label=format(value);
+  const center=horizontal?startX+Math.abs(width)/2:x+width/2;
+  const labelX=stacked||!horizontal?center:value<0?startX-5:startX+Math.abs(width)+5;
+  const labelY=stacked||horizontal?startY+Math.abs(height)/2:value<0?startY+Math.abs(height)+12:startY-7;
+  return <text className="visual-bar-value" x={labelX} y={labelY} textAnchor={stacked||!horizontal?'middle':value<0?'end':'start'} dominantBaseline={horizontal||stacked?'central':'auto'} fill={stacked?'#fff':'#3f3052'}>{label}</text>;
 }
 
 function VisualPlot({visual,onFilter}) {
@@ -121,7 +132,7 @@ function VisualPlot({visual,onFilter}) {
   const xTitle={value:shorten(horizontal?measureLabel:groupColumn,36),position:'bottom',offset:4};
   const yTitle={value:shorten(measureLabel,30),angle:-90,position:'insideLeft',offset:9};
   return <ResponsiveContainer width="100%" height={horizontal?Math.max(270,rows.length*30+55):290}>
-    <Chart accessibilityLayer data={data} layout={horizontal?'vertical':'horizontal'} margin={{top:12,right:22,left:8,bottom:24}} {...(stacked?{stackOffset:'sign'}:{})}>
+    <Chart accessibilityLayer data={data} layout={horizontal?'vertical':'horizontal'} margin={{top:24,right:horizontal?45:22,left:8,bottom:29}} {...(stacked?{stackOffset:'sign'}:{})}>
       <CartesianGrid stroke="#eeeaf5" vertical={horizontal} horizontal={!horizontal}/>
       {horizontal?<><XAxis {...measureAxis} label={xTitle}/><YAxis {...groupAxis} width={139} interval={0} label={{...yTitle,value:shorten(groupColumn,30)}}/></>:
         <><XAxis {...groupAxis} minTickGap={14} label={xTitle}/><YAxis {...measureAxis} width={82} label={yTitle}/></>}
@@ -133,7 +144,9 @@ function VisualPlot({visual,onFilter}) {
           return <Trace key={index} {...props} stroke={colors[index]} strokeWidth={2.5} fill={colors[index]} fillOpacity={.15} dot={{r:2.5}}
             activeDot={point=><circle cx={point.cx} cy={point.cy} r={5} fill={colors[index]} stroke="#fff" strokeWidth={2} cursor="pointer" onClick={()=>onFilter(point.payload)}/>}/>;
         }
-        return <Bar key={index} {...props} fill={colors[index]} stackId={stacked?'series':undefined} maxBarSize={56} cursor="pointer" onClick={point=>onFilter(point.payload)}/>;
+        return <Bar key={index} {...props} fill={colors[index]} stackId={stacked?'series':undefined} maxBarSize={56} cursor="pointer" onClick={point=>onFilter(point.payload)}>
+          <LabelList dataKey={seriesKey(index)} content={<BarValue horizontal={horizontal} stacked={stacked}/>}/>
+        </Bar>;
       })}
     </Chart>
   </ResponsiveContainer>;
@@ -149,12 +162,18 @@ function WindowControls({label,page,total,onChange}) {
 
 export function VisualCard({visual,onFilter,onPage,onSeriesPage}) {
   const scatter=visual.type==='scatter',pie=circular(visual.type);
+  const horizontal=visual.type==='horizontal-bar';
   const headings=scatter?[visual.groupColumn,visual.measureColumn,...(visual.compareColumn?[visual.compareColumn]:[])]:[visual.groupColumn,...(visual.compareColumn?visual.series:[visual.measureLabel]),...(pie?['Share']:[])];
   const displayRows=visual.rows.map(row=>scatter?[format(row.x),format(row.y),...(visual.compareColumn?[visual.series[row.series]]:[])]:[row.label,...row.values.map(format),...(pie?[`${format(row.percent)}%`]:[])]);
-  return <article className="insight-card visual-card">
+  return <article className="insight-card visual-card" data-visual-purpose={visual.purpose}>
     <div className="insight-card-title"><div><h2>{visual.title}</h2><p>{visualTypes[visual.type]}{visual.compareColumn&&` · Compared by ${visual.compareColumn}`}</p></div><span className="chart-mark bars"><BarChart3 size={17}/></span></div>
+    <div className="visual-axis-names">
+      <span><b>{pie?'Group by':'X-axis'}</b> {horizontal?visual.measureLabel:visual.groupColumn}</span>
+      <span><b>{pie?'Measure':'Y-axis'}</b> {horizontal?visual.groupColumn:visual.measureLabel}</span>
+    </div>
+    {!!visual.filterLabels?.length&&<p className="visual-filter-caption">{visual.filterLabels.join(' · ')}</p>}
     {visual.message||!visual.rows.length?<p className="visual-empty">{visual.message||'No matching values for this chart.'}</p>:<>
-      {visual.compareColumn&&<ul className="visual-legend" aria-label={`Legend for ${visual.compareColumn}`}>{visual.series.map((label,index)=><li key={index} title={label}><i style={{background:colors[index]}}/>{label}</li>)}</ul>}
+      {visual.compareColumn&&<ul className="visual-legend" aria-label={`Legend for ${visual.compareColumn}`}>{visual.series.map((label,index)=><li key={index} title={label}><i style={{background:colors[index]}}/>{legendLabel(visual,label)}</li>)}</ul>}
       {visual.rows.some(row=>scatter||row.values.some(value=>value!==null))?<VisualPlot visual={visual} onFilter={row=>row&&!row.combined&&onFilter(visual.groupColumn,row)}/>:<p className="visual-empty">No valid numerical values are available.</p>}
       <div className="visual-card-footer">
         <details className="visual-values"><summary>View plotted values</summary><div className="quality-table-wrap"><table className="quality-table"><thead><tr>{headings.map((label,index)=><th key={index}>{label}</th>)}</tr></thead><tbody>{displayRows.map((row,index)=><tr key={index}>{row.map((value,cell)=><td key={cell}>{value}</td>)}</tr>)}</tbody></table></div></details>
