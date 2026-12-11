@@ -56,7 +56,8 @@ export function filterDataset(sheet, options = {}) {
     const dateColumn=columns.includes(options.dateColumn)?options.dateColumn:'';
     if(dateColumn&&(options.dateFrom||options.dateTo)){const date=normalizeCalendarDate(row[dateColumn]);if(!date||(options.dateFrom&&date<options.dateFrom)||(options.dateTo&&date>options.dateTo))return false;}
     const numberColumn=columns.includes(options.numberColumn)?options.numberColumn:'';
-    if(numberColumn&&(options.minValue!==''||options.maxValue!=='')){const n=parseNumeric(row[numberColumn]);if(n===null||(options.minValue!==''&&n<Number(options.minValue))||(options.maxValue!==''&&n>Number(options.maxValue)))return false;}
+    const hasMin=options.minValue!=null&&options.minValue!=='',hasMax=options.maxValue!=null&&options.maxValue!=='';
+    if(numberColumn&&(hasMin||hasMax)){const n=parseNumeric(row[numberColumn]);if(n===null||(hasMin&&n<Number(options.minValue))||(hasMax&&n>Number(options.maxValue)))return false;}
     return true;
   });
 }

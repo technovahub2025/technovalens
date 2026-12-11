@@ -30,6 +30,7 @@ import {createAuthentication} from './auth.js';
 import {authenticationProxyHops,authenticationOrigins} from './auth-config.js';
 import {WorkspaceActivityStore,dashboardSummary} from './dashboard.js';
 import {isRequestId} from './conversation-message.js';
+import {calculateVisuals, visualReportKpis, visualRequest} from './visual-analytics.js';
 
 // Resolve the backend .env from this file, regardless of the directory used to start Node.
 const envPath = fileURLToPath(new URL("./.env", import.meta.url));
@@ -93,7 +94,8 @@ app.use('/api', (req, res, next) => {
 });
 
 app.use('/api',(req,res,next)=>{
-  if(storageReadOnly&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!['/ai/ask','/ai/ask/progress','/ask'].includes(req.path))return res.status(503).json({code:'STORAGE_READ_ONLY',error:'Storage is in read-only verification mode. No history or uploads were changed.'});
+  const visualRead=req.method==='POST'&&/^\/(?:analytics\/[^/]+\/visuals|reports\/[^/]+\.pdf)\/?$/i.test(req.path);
+  if(storageReadOnly&&!visualRead&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!['/ai/ask','/ai/ask/progress','/ask'].includes(req.path))return res.status(503).json({code:'STORAGE_READ_ONLY',error:'Storage is in read-only verification mode. No history or uploads were changed.'});
   next();
 });
 // Hold the activity barrier through both operation settlement and response end.
@@ -814,6 +816,16 @@ app.get('/api/analytics/:id/preview', async (req, res,next) => {
   res.json(request.doc.storageVersion===2?await sheetTask(req,res,request,'preview'):previewDataset(request.sheet, req.query));
   }catch(error){next(error);}
 });
+app.post('/api/analytics/:id/visuals', async (req,res,next)=>{
+  try{
+    const request=getSheetRequest(req,res,{loadRows:false});if(!request)return;
+    const options=visualRequest(request.sheet,req.body);
+    const visuals=request.doc.storageVersion===2
+      ?await sheetTask(req,res,request,'visuals',undefined,options)
+      :calculateVisuals(request.sheet,options);
+    res.json({visuals});
+  }catch(error){next(error);}
+});
 app.get('/api/analytics/:id/recommendations',async(req,res,next)=>{
   try{
     const request=getSheetRequest(req,res,{loadRows:false});if(!request)return;
@@ -843,12 +855,15 @@ function dashboardFilterOptions(sheet,raw={}){
   for(const key of ['minValue','maxValue'])if(clean[key]!==undefined&&clean[key]!==''&&!Number.isFinite(Number(clean[key])))delete clean[key];
   return clean;
 }
+function dashboardInsightKey(doc,sheet,filters){
+  return crypto.createHash('sha256').update(JSON.stringify([doc.contentHash||doc.fileId,sheet.name,filters])).digest('hex');
+}
 app.post('/api/analytics/:id/insights',async(req,res,next)=>{
   try{
     const request=getSheetRequest(req,res,{loadRows:false});if(!request)return;
     const {doc,sheet}=request,filters=dashboardFilterOptions(sheet,req.body?.filters||{});
     const stats=doc.storageVersion===2?await sheetTask(req,res,request,'analysis',undefined,filters):reportStats({...sheet,rows:doc.sheets.find(item=>item.name===sheet.name).rows},filters);
-    const key=crypto.createHash('sha256').update(JSON.stringify([doc.contentHash||doc.fileId,sheet.name,filters])).digest('hex');
+    const key=dashboardInsightKey(doc,sheet,filters);
     if(dashboardInsightCache.has(key))return res.json({...dashboardInsightCache.get(key),cached:true});
     const samples=doc.storageVersion===2?await sheetTask(req,res,request,'preview',undefined,{...filters,page:1,pageSize:8}):previewDataset({...sheet,rows:doc.sheets.find(item=>item.name===sheet.name).rows}, {...filters,page:1,pageSize:8});
     const facts=[{id:'record-count',label:'Matching records',value:stats.rowCount}];
@@ -878,18 +893,35 @@ app.get('/api/reports/:id.xlsx', async (req, res, next) => {
   } catch (error) { if (res.headersSent) res.destroy(); else next(error); }
   finally{if(exportPath)fs.rmSync(exportPath,{force:true});}
 });
-app.get('/api/reports/:id.pdf', async (req, res, next) => {
+async function downloadPdfReport(req,res,next) {
   const request = getSheetRequest(req, res); if (!request) return;
   let exportPath;
   try {
     const { doc, sheet } = request;
+    const options=req.method==='POST'?visualRequest(sheet,req.body):req.query;
+    if(req.method==='POST'){
+      const key=dashboardInsightKey(doc,sheet,dashboardFilterOptions(sheet,req.body?.filters||{}));
+      options.aiInsights=dashboardInsightCache.get(key)?.insights;
+    }
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.name.replace(/\.[^.]+$/, ''))}-report.pdf"`);
-    if(doc.storageVersion===2){exportPath=path.join(documentStorePath,`${doc.fileId}.sheets`,`report-${crypto.randomUUID()}.pdf`);await sheetTask(req,res,request,'pdf',exportPath);await pipeline(fs.createReadStream(exportPath),res);}
-    else{const {createPdfReport}=await import('./reports.js');const pdf=createPdfReport(doc,sheet,reportStats(sheet,req.query),new Date().toISOString());pdf.on('error',()=>res.destroy());pdf.pipe(res);pdf.end();}
+    if(doc.storageVersion===2){exportPath=path.join(documentStorePath,`${doc.fileId}.sheets`,`report-${crypto.randomUUID()}.pdf`);await sheetTask(req,res,request,'pdf',exportPath,options);await pipeline(fs.createReadStream(exportPath),res);}
+    else{
+      const {createPdfReport}=await import('./reports.js');
+      const stats=reportStats(sheet,options);
+      if(Array.isArray(options.visuals)){
+        stats.visuals=calculateVisuals(sheet,options,stats);
+        stats.kpis=visualReportKpis(stats,options.visualKpis);
+        stats.aiInsights=options.aiInsights;
+      }
+      const pdf=createPdfReport(doc,sheet,stats,new Date().toISOString());
+      const written=pipeline(pdf,res);pdf.end();await written;
+    }
   } catch (error) { if (res.headersSent) res.destroy(); else next(error); }
   finally{if(exportPath)fs.rmSync(exportPath,{force:true});}
-});
+}
+app.get('/api/reports/:id.pdf',downloadPdfReport);
+app.post('/api/reports/:id.pdf',downloadPdfReport);
 app.get("/api/excel/:id/preview", (req, res) => {
   const doc = getDocument(req.params.id);
   if (!doc || doc.kind !== "spreadsheet") return res.status(404).json({ error: "Workbook not found. Please upload it again." });

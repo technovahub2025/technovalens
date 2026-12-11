@@ -1,16 +1,15 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import axios from "axios";
 import { api } from "./api.js";
 import { workspaceFailureMessage } from "./workspace.js";
 import { validateAnalysis, validatePreview } from "./api-contracts.js";
-import { Activity, BarChart3, CalendarDays, ChevronLeft, ChevronRight, Download, FileSpreadsheet, Filter, LoaderCircle, Search, Settings2, Sparkles, Table2 } from "lucide-react";
-import { Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Activity, CalendarDays, ChevronLeft, ChevronRight, Download, FileSpreadsheet, Filter, LoaderCircle, Search, Settings2, Sparkles, Table2 } from "lucide-react";
+import { defaultVisuals, normalizeVisual, VisualBuilder, VisualCard } from "./VisualAnalytics.jsx";
 
-const colors=["#8052d6","#4385f5","#19b8a6","#ff9a55","#ed6aaf","#6d6ae8","#4bb9da"];
 const number=value=>value==null?"—":new Intl.NumberFormat("en",{maximumFractionDigits:2}).format(value);
 const read=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))||fallback;}catch{return fallback;}};
 const save=(key,value)=>{try{localStorage.setItem(key,JSON.stringify(value));}catch{/* Browser storage is optional. */}};
-const emptyControls=sheet=>({sheet,search:"",categoryColumn:"",categoryValue:"",filters:{},dateColumn:"",dateFrom:"",dateTo:"",numberColumn:"",minValue:"",maxValue:"",groupColumn:"",measureColumn:"",aggregation:"count",chartType:"bar",visibleKpis:null,visibleCharts:null,customized:false});
+const emptyControls=sheet=>({sheet,search:"",categoryColumn:"",categoryValue:"",filters:{},dateColumn:"",dateFrom:"",dateTo:"",numberColumn:"",minValue:"",maxValue:"",groupColumn:"",measureColumn:"",aggregation:"count",chartType:"bar",visibleKpis:null,visibleCharts:null,customized:false,visuals:null});
 function loadControls(fileKey,sheet){return {...emptyControls(sheet),...read(`${fileKey}.${encodeURIComponent(sheet)}`,read(fileKey,{})),sheet};}
 function filterPayload(controls){return {search:controls.search,categoryColumn:controls.categoryColumn,categoryValue:controls.categoryValue,filters:controls.filters,dateColumn:controls.dateColumn,dateFrom:controls.dateFrom,dateTo:controls.dateTo,numberColumn:controls.numberColumn,minValue:controls.minValue,maxValue:controls.maxValue};}
 function measureColumns(summary){return summary.types.numeric.filter(column=>!['identifier','serial-number','revision'].includes(summary.roles?.[column]));}
@@ -26,8 +25,6 @@ function recommendedIds(configuration,summary){
   if(configuration?.kpis?.length)return configuration.kpis.map(kpi=>kpi.id);
   return makeKpis(summary).slice(0,Math.min(5,summary.statusColumn?5:3)).map(item=>item.id);
 }
-function groupOptions(summary){return [...summary.types.category,...summary.types.text.filter(column=>summary.roles?.[column]==='name')];}
-function dimensionsFor(summary){return [...new Set([...summary.types.category,...summary.types.text,...summary.types.numeric])];}
 
 export default function AnalyticsReports({page,files,selectedId,onSelect}){
   const workbooks=files.filter(file=>file.kind==='spreadsheet');
@@ -37,103 +34,254 @@ export default function AnalyticsReports({page,files,selectedId,onSelect}){
   return <WorkbookView key={`${workbook.fileId}:${page}`} page={page} workbook={workbook} workbooks={workbooks} onSelect={onSelect}/>;
 }
 
+const cachedInsights=new Map();
+const calendar=new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeZone:'UTC'});
+function readableDate(value){
+  const raw=String(value);
+  const date=new Date(/^\d{4}-\d{2}-\d{2}(?:T|$)/.test(raw)?raw.slice(0,10):'');
+  return Number.isFinite(+date)?calendar.format(date):String(value);
+}
+const selectedSheet=(workbook,key)=>{
+  const saved=read(`${key}.sheet`,'');
+  return workbook.sheetNames.includes(saved)?saved:workbook.sheetNames[0]||'';
+};
+
 function WorkbookView({page,workbook,workbooks,onSelect}){
   const fileKey=`technovalens.analysis.${workbook.fileId}`;
-  const firstSheet=workbook.sheetNames?.[0]||"";
-  const [controls,setControls]=useState(()=>loadControls(fileKey,firstSheet));
+  const [controls,setControls]=useState(()=>loadControls(fileKey,selectedSheet(workbook,fileKey)));
   const [summary,setSummary]=useState(null),[table,setTable]=useState(null),[schema,setSchema]=useState(null);
-  const [recommendation,setRecommendation]=useState(null),[recommendationState,setRecommendationState]=useState('loading'),[customizing,setCustomizing]=useState(false);
+  const [recommendation,setRecommendation]=useState(null),[customizing,setCustomizing]=useState(false);
   const [aiInsights,setAiInsights]=useState(null),[aiBusy,setAiBusy]=useState(false),[aiError,setAiError]=useState('');
+  const aiRequest=useRef(null);
   const [sort,setSort]=useState(''),[direction,setDirection]=useState('asc'),[pageNo,setPageNo]=useState(1);
   const [loading,setLoading]=useState(true),[tableLoading,setTableLoading]=useState(true),[error,setError]=useState(''),[exporting,setExporting]=useState(''),[retry,setRetry]=useState(0);
-  const [query,setQuery]=useState(controls);
-  const isReport=page.toLowerCase().includes('report');
-  const update=patch=>{setControls(previous=>{const next={...previous,...patch};const activeColumns=new Set(Object.entries(next.filters||{}).filter(([,value])=>value).map(([column])=>column));if(next.categoryColumn&&next.categoryValue)activeColumns.add(next.categoryColumn);if(next.groupColumn&&activeColumns.has(next.groupColumn)&&!Object.hasOwn(patch,'groupColumn'))next.groupColumn='';if(['groupColumn','measureColumn','aggregation','chartType'].some(key=>Object.hasOwn(patch,key))&&!Object.hasOwn(patch,'customized'))next.customized=true;return next;});setPageNo(1);};
-  useEffect(()=>{save(`${fileKey}.${encodeURIComponent(controls.sheet)}`,controls);const timer=setTimeout(()=>setQuery(controls),220);return()=>clearTimeout(timer);},[controls,fileKey]);
-  const queryKey=JSON.stringify(query),pending=loading||JSON.stringify(controls)!==queryKey;
-  const analysisParams={...query,sheet:query.sheet};
+  const [active,setActive]=useState(0);
+  const [chartResult,setChartResult]=useState(null);
+  const isReport=page==='Reports';
+  const filterKey=JSON.stringify({sheet:controls.sheet,...filterPayload(controls)});
+  const [queryKey,setQueryKey]=useState(filterKey);
+  const {sheet,...filters}=useMemo(()=>JSON.parse(queryKey),[queryKey]);
+  const analysisParams={...filters,sheet,filters:Object.keys(filters.filters).length?JSON.stringify(filters.filters):undefined};
+  const activeSchema=schema?.sheetName===controls.sheet?schema:null;
+  const pending=loading||filterKey!==queryKey;
+  const availableKpis=useMemo(()=>summary?makeKpis(summary):[],[summary]);
+  const validRecommendation=recommendation?.sheet===controls.sheet?recommendation.data:null;
+  const visibleKpis=controls.visibleKpis||(summary?recommendedIds(validRecommendation?.configuration,summary):[]);
+  const visuals=activeSchema?.columns.length?(controls.visuals||defaultVisuals(activeSchema,controls)).map(item=>normalizeVisual(item,activeSchema)):[];
+  const activeVisual=Math.min(active,Math.max(0,visuals.length-1));
+  const chartKey=JSON.stringify(visuals);
+  const renderedCharts=chartResult?.filterKey===queryKey&&chartResult?.chartKey===chartKey?chartResult:null;
+  const insightKey=`${workbook.fileId}:${queryKey}`;
+
   useEffect(()=>{
-    const controller=new AbortController();setLoading(true);setSummary(null);setError('');
+    save(`${fileKey}.${encodeURIComponent(controls.sheet)}`,controls);
+    save(`${fileKey}.sheet`,controls.sheet);
+  },[controls,fileKey]);
+  useEffect(()=>{
+    const timer=setTimeout(()=>setQueryKey(filterKey),180);
+    return()=>clearTimeout(timer);
+  },[filterKey]);
+  useEffect(()=>{
+    const controller=new AbortController();
+    setLoading(true);setError('');
     api.get(`/analytics/${workbook.fileId}`,{params:analysisParams,signal:controller.signal})
-      .then(({data})=>{validateAnalysis(data);setSummary(data);setSchema(data);})
-      .catch(err=>{if(!axios.isCancel(err))setError(workspaceFailureMessage(err)||err.response?.data?.error||err.message||'Could not analyze this worksheet.');})
+      .then(({data})=>{
+        validateAnalysis(data);setSummary(data);
+        setSchema(previous=>previous?.sheetName===data.sheetName?previous:data);
+      })
+      .catch(err=>{if(!axios.isCancel(err)){setSummary(null);setError(workspaceFailureMessage(err)||err.response?.data?.error||err.message||'Could not analyze this worksheet.');}})
       .finally(()=>{if(!controller.signal.aborted)setLoading(false);});
     return()=>controller.abort();
   },[workbook.fileId,queryKey,retry]);
   useEffect(()=>{
     if(isReport)return undefined;
-    const controller=new AbortController();setRecommendationState('loading');
-    api.get(`/analytics/${workbook.fileId}/recommendations`,{params:{sheet:controls.sheet},signal:controller.signal})
-      .then(({data})=>{setRecommendation(data);setRecommendationState(data.source||'deterministic');setControls(previous=>{
-        if(previous.customized)return previous;
-        const chart=data.configuration?.charts?.find(item=>item.groupColumn)||{};
-        const next={...previous,groupColumn:chart.groupColumn||previous.groupColumn,measureColumn:chart.measureColumn||'',aggregation:chart.aggregation||'count',chartType:chart.type==='horizontal-bar'?'horizontal-bar':chart.type==='donut'?'donut':'bar',visibleKpis:recommendedIds(data.configuration,summary||{rowCount:0,totalRowCount:0,statusCounts:[],types:{numeric:[],category:[],text:[]},columnStats:{},roles:{}}),visibleCharts:data.configuration?.charts?.map(item=>item.id==='mix'?'mix':item.id==='trend'?'trend':'category')||['category','mix','trend']};
-        return next;
-      });})
-      .catch(err=>{if(!axios.isCancel(err)){setRecommendationState('deterministic');setRecommendation({source:'deterministic',configuration:null});}});
+    const controller=new AbortController();
+    const sheet=controls.sheet;
+    api.get(`/analytics/${workbook.fileId}/recommendations`,{params:{sheet},signal:controller.signal})
+      .then(({data})=>{
+        setRecommendation({sheet,data});
+        setControls(previous=>previous.sheet===sheet&&!previous.visibleKpis&&data.configuration?.kpis?.length
+          ?{...previous,visibleKpis:data.configuration.kpis.map(kpi=>kpi.id)}
+          :previous);
+      }).catch(()=>{});
     return()=>controller.abort();
   },[workbook.fileId,controls.sheet,isReport]);
-  useEffect(()=>{const controller=new AbortController();setTableLoading(true);setTable(null);
+  useEffect(()=>{
+    const controller=new AbortController();
+    setTableLoading(true);setTable(null);
     api.get(`/analytics/${workbook.fileId}/preview`,{params:{...analysisParams,page:pageNo,pageSize:12,sort,direction},signal:controller.signal})
       .then(({data})=>{validatePreview(data);setTable(data);if(data.page!==pageNo)setPageNo(data.page);})
       .catch(err=>{if(!axios.isCancel(err))setError(workspaceFailureMessage(err)||err.response?.data?.error||err.message||'Could not load matching records.');})
-      .finally(()=>{if(!controller.signal.aborted)setTableLoading(false);});return()=>controller.abort();
+      .finally(()=>{if(!controller.signal.aborted)setTableLoading(false);});
+    return()=>controller.abort();
   },[workbook.fileId,queryKey,pageNo,sort,direction,retry]);
-  useEffect(()=>{setAiInsights(null);setAiError('');},[queryKey,workbook.fileId]);
-  const availableKpis=useMemo(()=>summary?makeKpis(summary):[],[summary]);
-  const visibleKpis=controls.visibleKpis||recommendedIds(recommendation?.configuration,summary||{rowCount:0,totalRowCount:0,statusCounts:[],types:{numeric:[],category:[],text:[]},columnStats:{},roles:{}});
-  const visibleCharts=controls.visibleCharts||['category','mix','trend'];
-  const columns=summary?groupOptions(summary):[];
-  const availableMeasures=summary?dimensionsFor(summary):[];
+  useEffect(()=>{
+    if(filterKey!==queryKey||!activeSchema?.columns.length)return undefined;
+    const controller=new AbortController();
+    const timer=setTimeout(()=>{
+      api.post(`/analytics/${workbook.fileId}/visuals`,{filters,visuals:JSON.parse(chartKey)},{params:{sheet},signal:controller.signal})
+        .then(({data})=>setChartResult({filterKey:queryKey,chartKey,visuals:data.visuals}))
+        .catch(err=>{if(!axios.isCancel(err))setChartResult({filterKey:queryKey,chartKey,error:workspaceFailureMessage(err)||err.response?.data?.error||err.message||'Could not calculate the visualizations.'});});
+    },100);
+    return()=>{clearTimeout(timer);controller.abort();};
+  },[workbook.fileId,queryKey,filterKey,chartKey,activeSchema?.columns.length,retry]);
+  useEffect(()=>{
+    setAiInsights(cachedInsights.get(insightKey)||null);setAiError('');setAiBusy(false);
+    return()=>aiRequest.current?.abort();
+  },[insightKey]);
 
-  async function download(format){setExporting(format);setError('');try{const response=await api.get(`/reports/${workbook.fileId}.${format}`,{params:analysisParams,responseType:'blob'});const url=URL.createObjectURL(response.data),link=document.createElement('a');link.href=url;link.download=`${workbook.fileName.replace(/\.[^.]+$/,'')}-report.${format}`;document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(err){let message='Could not export this report. Please retry.';if(err.response?.data instanceof Blob){try{message=JSON.parse(await err.response.data.text()).error||message;}catch{/* Keep fallback. */}}setError(workspaceFailureMessage(err)||message);}finally{setExporting('');}}
-  async function generateInsights(){setAiBusy(true);setAiError('');setAiInsights(null);try{const {data}=await api.post(`/analytics/${workbook.fileId}/insights`,{filters:filterPayload(query)},{params:{sheet:query.sheet}});setAiInsights(data.insights||[]);}catch(err){setAiError(err.response?.data?.error||err.message||'AI insights are unavailable right now.');}finally{setAiBusy(false);}}
-  function setChartFilter(value){if(!summary||value==='Other groups (combined)')return;const column=summary.charts.bar.groupColumn;if(column)update({categoryColumn:column,categoryValue:value,filters:{...controls.filters,[column]:''}});}
-  function setTrendFilter(period){const dateColumn=summary?.charts.trend.dateColumn;if(dateColumn&&/^\d{4}-\d{2}$/.test(period)){const [year,month]=period.split('-').map(Number);const last=new Date(year,month,0).getDate();update({dateColumn,dateFrom:`${period}-01`,dateTo:`${period}-${String(last).padStart(2,'0')}`});}}
-  function changeSheet(sheet){setControls(loadControls(fileKey,sheet));setSort('');setPageNo(1);setAiInsights(null);}
-  function restoreDefault(){const config=recommendation?.configuration,chart=config?.charts?.find(item=>item.groupColumn)||{};setControls(previous=>({...previous,groupColumn:chart.groupColumn||schema?.charts.bar.groupColumn||'',measureColumn:chart.measureColumn||'',aggregation:chart.aggregation||'count',chartType:chart.type==='horizontal-bar'?'horizontal-bar':chart.type==='donut'?'donut':'bar',visibleKpis:recommendedIds(config,summary),visibleCharts:config?.charts?.map(item=>item.id==='mix'?'mix':item.id==='trend'?'trend':'category')||['category','mix','trend'],customized:false}));}
+  function updateFilters(patch){
+    setControls(previous=>({...previous,...patch,visuals:previous.visuals?.map(visual=>({...visual,page:1,seriesPage:1}))||null}));
+    setPageNo(1);
+  }
+  function updateVisual(index,visual){
+    setControls(previous=>({...previous,visuals:visuals.map((item,position)=>position===index?normalizeVisual(visual,activeSchema):item)}));
+  }
+  function addVisual(){
+    const created=normalizeVisual({type:'bar',groupColumn:visuals[activeVisual]?.groupColumn},activeSchema);
+    setControls(previous=>({...previous,visuals:[...visuals,created]}));setActive(visuals.length);
+  }
+  function removeVisual(){
+    setControls(previous=>({...previous,visuals:visuals.filter((_,index)=>index!==activeVisual)}));setActive(Math.max(0,activeVisual-1));
+  }
+  function restoreDefault(){
+    const config=validRecommendation?.configuration;
+    const defaults=emptyControls(controls.sheet);
+    setControls(previous=>({...previous,visuals:defaultVisuals(activeSchema,defaults,config),visibleKpis:recommendedIds(config,summary)}));
+    setActive(0);
+  }
+  function changeSheet(next){
+    setControls(loadControls(fileKey,next));setSort('');setPageNo(1);setActive(0);setAiInsights(null);
+  }
+  function setChartFilter(column,row){
+    if(row.date){
+      updateFilters({dateColumn:column,dateFrom:row.date,dateTo:row.date});
+      return;
+    }
+    const value=row.key??'(blank)';
+    const previous=controls.filters[column]||(controls.categoryColumn===column?controls.categoryValue:'');
+    updateFilters({filters:{...controls.filters,[column]:previous===value?'':value},...(controls.categoryColumn===column?{categoryColumn:'',categoryValue:''}:{})});
+  }
+  async function download(format){
+    setExporting(format);setError('');
+    try{
+      const url=`/reports/${workbook.fileId}.${format}`;
+      const response=format==='pdf'
+        ?await api.post(url,{filters,visuals,kpis:availableKpis.filter(item=>visibleKpis.includes(item.id)).map(item=>item.id)},{params:{sheet},responseType:'blob'})
+        :await api.get(url,{params:analysisParams,responseType:'blob'});
+      const blobUrl=URL.createObjectURL(response.data),link=document.createElement('a');
+      link.href=blobUrl;link.download=`${workbook.fileName.replace(/\.[^.]+$/,'')}-report.${format}`;
+      document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(blobUrl),1000);
+    }catch(err){
+      let message='Could not export this report. Please retry.';
+      if(err.response?.data instanceof Blob){try{message=JSON.parse(await err.response.data.text()).error||message;}catch{/* Keep fallback. */}}
+      setError(workspaceFailureMessage(err)||message);
+    }finally{setExporting('');}
+  }
+  async function generateInsights(){
+    const controller=new AbortController();aiRequest.current=controller;
+    setAiBusy(true);setAiError('');setAiInsights(null);
+    try{
+      const {data}=await api.post(`/analytics/${workbook.fileId}/insights`,{filters},{params:{sheet},signal:controller.signal});
+      const items=data.insights||[];
+      cachedInsights.set(insightKey,items);
+      if(cachedInsights.size>30)cachedInsights.delete(cachedInsights.keys().next().value);
+      setAiInsights(items);
+    }catch(err){
+      if(!axios.isCancel(err))setAiError(err.response?.data?.error||err.message||'AI insights are unavailable right now.');
+    }finally{if(!controller.signal.aborted)setAiBusy(false);}
+  }
 
   return <div className="insights-page" aria-busy={pending}>
-    <div className="insights-heading"><div><span className="eyebrow"><Sparkles size={14}/> WORKBOOK INTELLIGENCE</span><h1>{page==='Dashboard'?(recommendation?.configuration?.title||'Dashboard'):page}</h1><p>{isReport?'A professional report based on the selected worksheet and filters.':'Explore verified results from the selected worksheet.'}</p></div>
-      <div className="insights-actions"><label className="workbook-picker"><FileSpreadsheet size={17}/><select aria-label="Workbook" value={workbook.fileId} onChange={e=>onSelect(e.target.value)}>{workbooks.map(file=><option key={file.fileId} value={file.fileId}>{file.fileName}</option>)}</select></label>
+    <div className="insights-heading"><div><h1>{isReport?page:validRecommendation?.configuration?.title||page}</h1><p>{isReport?'Review and export visuals from your filtered worksheet.':'Explore relationships across your worksheet.'}</p></div>
+      <div className="insights-actions">
+        <label className="workbook-picker"><FileSpreadsheet size={17}/><select aria-label="Workbook" value={workbook.fileId} onChange={e=>onSelect(e.target.value)}>{workbooks.map(file=><option key={file.fileId} value={file.fileId}>{file.fileName}</option>)}</select></label>
         <label className="workbook-picker"><Table2 size={16}/><select aria-label="Worksheet" value={controls.sheet} onChange={e=>changeSheet(e.target.value)}>{workbook.sheetNames.map(name=><option key={name}>{name}</option>)}</select></label>
-        {!isReport&&<button className="insight-button" aria-expanded={customizing} onClick={()=>setCustomizing(value=>!value)}><Settings2 size={16}/>{customizing?'Close customization':'Customize dashboard'}</button>}
-        {isReport&&<><button disabled={pending||!summary||!!exporting} className="insight-button" onClick={()=>download('xlsx')}><Download size={16}/>{exporting==='xlsx'?'Exporting…':'Excel'}</button><button disabled={pending||!summary||!!exporting} className="insight-button primary" onClick={()=>download('pdf')}><Download size={16}/>{exporting==='pdf'?'Exporting…':'Download PDF'}</button></>}
+        {!isReport&&<button className="insight-button" aria-expanded={customizing} onClick={()=>setCustomizing(value=>!value)}><Settings2 size={16}/> Dashboard settings</button>}
+        {isReport&&<>
+          <button disabled={pending||!summary||!!exporting} className="insight-button" onClick={()=>download('xlsx')}><Download size={16}/>{exporting==='xlsx'?'Exporting…':'Excel'}</button>
+          <button disabled={pending||!summary||!!exporting||(visuals.length>0&&!renderedCharts?.visuals)} className="insight-button primary" onClick={()=>download('pdf')}><Download size={16}/>{exporting==='pdf'?'Exporting…':'Download PDF'}</button>
+        </>}
       </div>
     </div>
     <div className="insight-fileline"><FileSpreadsheet size={16}/><b>{workbook.fileName}</b><CalendarDays size={15}/><span>{isReport&&summary?`Generated ${new Date(summary.generatedAt).toLocaleString()}`:`Uploaded ${new Date(workbook.uploadedAt).toLocaleDateString()}`}</span><span className="analysis-status" role="status">{pending?<><LoaderCircle size={14} className="insight-spinner"/> Updating results…</>:error?'Needs attention':'Analysis ready'}</span></div>
-    <FilterControls controls={controls} summary={schema} update={update} summaryCount={summary?.rowCount} totalCount={summary?.totalRowCount}/>
-    {!isReport&&customizing&&summary&&<section className="insight-card customize-card"><div className="insight-card-title"><div><h2>Customize dashboard</h2><p>Choose compatible measures and the views that matter to your team.</p></div></div><div className="customize-grid"><label>Chart grouping<select value={controls.groupColumn||summary.charts.bar.groupColumn||''} onChange={e=>update({groupColumn:e.target.value})}><option value="">Automatic</option>{columns.map(column=><option key={column}>{column}</option>)}</select></label><label>Measure<select value={controls.measureColumn} onChange={e=>update({measureColumn:e.target.value,aggregation:e.target.value&&measureColumns(summary).includes(e.target.value)?'sum':e.target.value?'distinct-count':'count'})}><option value="">Record count</option>{availableMeasures.map(column=><option key={column}>{column}</option>)}</select></label><label>Aggregation<select value={controls.aggregation} onChange={e=>update({aggregation:e.target.value})}><option value="count">Count records</option>{controls.measureColumn&&<option value="distinct-count">Distinct count</option>}{controls.measureColumn&&measureColumns(summary).includes(controls.measureColumn)&&['sum','average','minimum','maximum'].map(value=><option key={value} value={value}>{value[0].toUpperCase()+value.slice(1)}</option>)}</select></label><label>Chart type<select value={controls.chartType} onChange={e=>update({chartType:e.target.value})}><option value="bar">Bar</option><option value="horizontal-bar">Horizontal bar</option><option value="donut">Donut</option></select></label></div><div className="customize-options"><fieldset><legend>Visible KPI cards</legend>{availableKpis.map(item=><label key={item.id}><input type="checkbox" checked={visibleKpis.includes(item.id)} onChange={e=>update({visibleKpis:e.target.checked?[...visibleKpis,item.id]:visibleKpis.filter(id=>id!==item.id),customized:true})}/>{item.label}</label>)}</fieldset><fieldset><legend>Visible charts</legend>{[['category','Grouped comparison'],['mix','Category mix'],['trend','Date trend']].map(([id,label])=><label key={id}><input type="checkbox" checked={visibleCharts.includes(id)} onChange={e=>update({visibleCharts:e.target.checked?[...visibleCharts,id]:visibleCharts.filter(value=>value!==id),customized:true})}/>{label}</label>)}</fieldset></div><div className="customize-footer"><span>Saved for this workbook and worksheet.</span><button className="insight-button" onClick={restoreDefault}>Restore recommended dashboard</button></div></section>}
-    {recommendationState==='loading'&&!isReport&&<p className="recommendation-status" role="status"><LoaderCircle size={14} className="insight-spinner"/> Preparing worksheet recommendations; verified analytics remain available.</p>}
-    {error&&<div role="alert" className="insight-error">{error} <button className="insight-button" onClick={()=>setRetry(value=>value+1)}>Retry</button></div>}
+    <VisualBuilder schema={activeSchema} visuals={visuals} active={activeVisual} onActive={setActive} onChange={updateVisual} onAdd={addVisual} onRemove={removeVisual}>
+      <FilterControls controls={controls} summary={activeSchema} update={updateFilters} summaryCount={pending?null:summary?.rowCount} totalCount={activeSchema?.totalRowCount}/>
+    </VisualBuilder>
+    {!isReport&&customizing&&summary&&activeSchema&&<section className="insight-card customize-card"><div className="insight-card-title"><div><h2>Dashboard settings</h2><p>Choose KPI cards for this worksheet.</p></div></div>
+      <div className="customize-options"><fieldset><legend>Visible KPI cards</legend>{availableKpis.map(item=><label key={item.id}><input type="checkbox" checked={visibleKpis.includes(item.id)} onChange={e=>setControls(previous=>({...previous,visibleKpis:e.target.checked?[...visibleKpis,item.id]:visibleKpis.filter(id=>id!==item.id)}))}/>{item.label}</label>)}</fieldset></div>
+      <div className="customize-footer"><button className="insight-button" onClick={restoreDefault}>Restore recommended dashboard</button></div>
+    </section>}
+    {(error||renderedCharts?.error)&&<div role="alert" className="insight-error">{error||renderedCharts.error} <button className="insight-button" onClick={()=>{setChartResult(null);setRetry(value=>value+1);}}>Retry</button></div>}
     {pending&&<div className="insight-loading" role="status"><LoaderCircle className="insight-spinner" size={24}/><span>Recalculating verified worksheet results…</span></div>}
     {summary&&!pending&&<>
       {!summary.rowCount&&<div className="insight-empty compact-empty"><h2>{summary.totalRowCount?'No matching records':'This worksheet has no data rows'}</h2><p>{summary.totalRowCount?'Remove a filter or reset all filters to see records.':'Choose another worksheet or upload a workbook with data rows.'}</p></div>}
       <section className="insight-kpis">{availableKpis.filter(item=>visibleKpis.includes(item.id)).map(item=><Kpi key={item.id} {...item} value={typeof item.value==='number'?number(item.value):item.value}/>)}</section>
-      <section className="insight-charts">
-        {visibleCharts.includes('trend')&&summary.charts.trend.data.length>0&&<ChartCard title={summary.charts.trend.title} subtitle="Select a month to filter matching records" mark="trend" icon={<Activity size={17}/>}><ResponsiveContainer width="100%" height={245}><LineChart accessibilityLayer data={summary.charts.trend.data} margin={{top:8,right:12,left:0,bottom:0}}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#eeeaf5"/><XAxis dataKey="period" tick={{fontSize:12}}/><YAxis width={66} tick={{fontSize:12}} tickFormatter={value=>Intl.NumberFormat('en',{notation:'compact'}).format(value)}/><Tooltip formatter={value=>number(value)}/><Line isAnimationActive={false} type="monotone" dataKey="value" name={summary.charts.trend.valueColumn||'Records'} stroke={colors[0]} strokeWidth={3} dot={point=><circle cx={point.cx} cy={point.cy} r={4} fill={colors[0]} stroke="white" strokeWidth={2} style={{cursor:'pointer'}} onClick={()=>setTrendFilter(point.payload?.period)}/>} activeDot={point=><circle cx={point.cx} cy={point.cy} r={6} fill={colors[0]} stroke="white" strokeWidth={2} style={{cursor:'pointer'}} onClick={()=>setTrendFilter(point.payload?.period)}/>} /></LineChart></ResponsiveContainer></ChartCard>}
-        {visibleCharts.includes('category')&&<ChartCard title={summary.charts.bar.title} subtitle="Select a group to filter the dashboard" mark="bars" icon={<BarChart3 size={17}/>}>{summary.charts.bar.data.length?<CategoryChart data={summary.charts.bar.data} type={controls.chartType} valueKey={summary.charts.bar.valueKey||'count'} valueLabel={summary.charts.bar.measureColumn?`${summary.charts.bar.measureColumn} (${summary.charts.bar.aggregation})`:'Records'} onSelect={setChartFilter}/>:<ChartEmpty text="Choose a grouping column with more than one meaningful value."/>}</ChartCard>}
-        {visibleCharts.includes('mix')&&summary.charts.pie.length>1&&<ChartCard title={`Mix by ${summary.charts.bar.groupColumn||'category'}`} subtitle="Select a segment to filter matching records" mark="mix" icon={<Activity size={17}/>} className="pie-card"><div className="pie-layout"><ResponsiveContainer width="54%" height={220}><PieChart><Pie isAnimationActive={false} data={summary.charts.pie} dataKey={summary.charts.bar.valueKey||'count'} nameKey="name" innerRadius={54} outerRadius={82} paddingAngle={2}>{summary.charts.pie.map((item,index)=><Cell key={item.name} fill={colors[index%colors.length]} cursor="pointer" onClick={()=>setChartFilter(item.name)}/>)}</Pie><Tooltip formatter={value=>number(value)}/></PieChart></ResponsiveContainer><div className="pie-legend">{summary.charts.pie.map((item,index)=><button key={item.name} onClick={()=>setChartFilter(item.name)}><i style={{background:colors[index%colors.length]}}/><span title={item.name}>{item.name}</span><b>{number(item[summary.charts.bar.valueKey||'count'])}</b></button>)}</div></div></ChartCard>}
+      {!!visuals.length&&!renderedCharts&&<div className="insight-loading" role="status"><LoaderCircle className="insight-spinner" size={20}/> Updating visualizations…</div>}
+      {!!renderedCharts?.visuals?.length&&<section className="visual-grid" aria-label="Worksheet visualizations">
+        {renderedCharts.visuals.map((visual,index)=><VisualCard key={index} visual={visual} onFilter={setChartFilter} onPage={page=>updateVisual(index,{...visuals[index],page})} onSeriesPage={seriesPage=>updateVisual(index,{...visuals[index],page:1,seriesPage})}/>)}
+      </section>}
+      <section className="insight-card report-findings">
+        <div className="insight-card-title"><div><h2>Business insights</h2><p>Verified findings from the current filters</p></div><button className="insight-button" disabled={aiBusy||!summary.rowCount} onClick={generateInsights}><Sparkles size={15}/>{aiBusy?'Generating…':'Generate AI insights'}</button></div>
+        <ul>{summary.findings.map((finding,index)=><li key={index}>{finding}</li>)}</ul>
+        {aiInsights?.length>0&&<div className="ai-insights">{aiInsights.map((item,index)=><article key={index}><p>{item.text}</p><small>Verified evidence: {item.evidence.map(fact=>`${fact.label}: ${number(fact.value)}`).join(' · ')}</small></article>)}</div>}
+        {aiError&&<p className="ai-insight-error" role="alert">{aiError}</p>}
       </section>
-      <section className="insight-card report-findings"><div className="insight-card-title"><div><span className="eyebrow">KEY INSIGHTS · VERIFIED FILTERED RESULTS</span><h2>What stands out</h2></div>{!isReport&&<button className="insight-button" disabled={aiBusy||!summary.rowCount} onClick={generateInsights}><Sparkles size={15}/>{aiBusy?'Generating…':'Generate AI insights'}</button>}</div><ul>{summary.findings.map((finding,index)=><li key={`${index}:${finding}`}>{finding}</li>)}</ul>{!isReport&&aiInsights&&<div className="ai-insights">{aiInsights.map((item,index)=><article key={index}><p>{item.text}</p><small>Verified evidence: {item.evidence.map(fact=>`${fact.label}: ${number(fact.value)}`).join(' · ')}</small></article>)}</div>}{aiError&&<p className="ai-insight-error" role="alert">{aiError}</p>}</section>
       <details className="quality-details"><summary>Data quality and worksheet statistics</summary><section className="insight-card quality-card"><div className="insight-card-title"><div><h2>Data quality</h2><p>Quality measurements for the current filtered records.</p></div><span className="chart-mark quality"><Filter size={17}/></span></div><div className="quality-table-wrap"><table className="quality-table"><thead><tr>{['Column','Type','Present','Missing','Invalid','Distinct','Sum','Average','Minimum','Maximum'].map(heading=><th key={heading}>{heading}</th>)}</tr></thead><tbody>{Object.entries(summary.columnStats).map(([name,stat])=><tr key={name}><td><b>{name}</b></td><td>{stat.type}</td><td>{number(stat.count-stat.missing)}</td><td>{number(stat.missing)}</td><td>{number(stat.invalid)}</td><td>{number(stat.unique)}</td><td>{number(stat.sum)}</td><td>{number(stat.average)}</td><td>{number(stat.min)}</td><td>{number(stat.max)}</td></tr>)}</tbody></table></div></section></details>
-      <section className="insight-card preview-card"><div className="insight-card-title"><div><h2>Matching records</h2><p>Sort by any column and browse the rows behind these results.</p></div><span className="chart-mark bars"><Table2 size={17}/></span></div><div className="data-table-wrap">{tableLoading?<p role="status">Loading records…</p>:<table className="quality-table data-table"><thead><tr>{table?.columns.map(column=><th key={column} aria-sort={sort===column?direction==='asc'?'ascending':'descending':'none'}><button onClick={()=>{setDirection(sort===column&&direction==='asc'?'desc':'asc');setSort(column);setPageNo(1);}}>{column}{sort===column?(direction==='asc'?' ↑':' ↓'):''}</button></th>)}</tr></thead><tbody>{table?.rows.map((row,index)=><tr key={index}>{table.columns.map(column=><td key={column} title={String(row[column]??'')}>{row[column]==null||String(row[column]).trim()===''?<span className="missing-cell">Empty</span>:String(row[column])}</td>)}</tr>)}</tbody></table>}</div><div className="pagination"><span>{number(table?.total)} matching records</span><div><button aria-label="Previous page" disabled={tableLoading||pageNo<=1} onClick={()=>setPageNo(value=>value-1)}><ChevronLeft size={16}/></button><b>Page {table?.page||pageNo} of {table?.totalPages||1}</b><button aria-label="Next page" disabled={tableLoading||pageNo>=(table?.totalPages||1)} onClick={()=>setPageNo(value=>value+1)}><ChevronRight size={16}/></button></div></div></section>
-      <section className="report-note"><b>Method</b><div><p>All displayed measures are calculated from the selected worksheet and active filters. Exports use the same filter and chart settings.</p>{summary.warnings.map((warning,index)=><p key={index}>{warning}</p>)}</div></section>
+      <section className="insight-card preview-card"><div className="insight-card-title"><div><h2>Matching records</h2><p>Sort by any column and browse the rows behind these results.</p></div><span className="chart-mark bars"><Table2 size={17}/></span></div><div className="data-table-wrap">{tableLoading?<p role="status">Loading records…</p>:<table className="quality-table data-table"><thead><tr>{table?.columns.map(column=><th key={column} aria-sort={sort===column?direction==='asc'?'ascending':'descending':'none'}><button onClick={()=>{setDirection(sort===column&&direction==='asc'?'desc':'asc');setSort(column);setPageNo(1);}}>{column}{sort===column?(direction==='asc'?' ↑':' ↓'):''}</button></th>)}</tr></thead><tbody>{table?.rows.map((row,index)=><tr key={index}>{table.columns.map(column=><td key={column} title={summary.types.date.includes(column)&&row[column]!=null?readableDate(row[column]):String(row[column]??'')}>{row[column]==null||String(row[column]).trim()===''?<span className="missing-cell">Empty</span>:summary.types.date.includes(column)?readableDate(row[column]):String(row[column])}</td>)}</tr>)}</tbody></table>}</div><div className="pagination"><span>{number(table?.total)} matching records</span><div><button aria-label="Previous page" disabled={tableLoading||pageNo<=1} onClick={()=>setPageNo(value=>value-1)}><ChevronLeft size={16}/></button><b>Page {table?.page||pageNo} of {table?.totalPages||1}</b><button aria-label="Next page" disabled={tableLoading||pageNo>=(table?.totalPages||1)} onClick={()=>setPageNo(value=>value+1)}><ChevronRight size={16}/></button></div></div></section>
+      <section className="report-note"><b>Method</b><div><p>All displayed measures are calculated from the selected worksheet and active filters. The PDF uses the displayed charts. Both exports use the active filters.</p>{summary.warnings.map((warning,index)=><p key={index}>{warning}</p>)}</div></section>
     </>}
   </div>;
 }
 
 function FilterControls({controls,summary,update,summaryCount,totalCount}){
   const categoryColumns=summary?[...new Set([...summary.types.category,...summary.types.text.filter(column=>summary.roles?.[column]==='name')])]:[];
-  const chips=[...Object.entries(controls.filters||{}).filter(([,value])=>value).map(([column,value])=>({id:`filter-${column}`,label:`${column}: ${value}`,clear:()=>update({filters:{...controls.filters,[column]:''}})})),...(controls.categoryValue?[{id:'category',label:`${controls.categoryColumn}: ${controls.categoryValue}`,clear:()=>update({categoryValue:''})}]:[]),...(controls.search?[{id:'search',label:`Search: ${controls.search}`,clear:()=>update({search:''})}]:[]),...(controls.dateFrom?[{id:'from',label:`From ${controls.dateFrom}`,clear:()=>update({dateFrom:''})}]:[]),...(controls.dateTo?[{id:'to',label:`To ${controls.dateTo}`,clear:()=>update({dateTo:''})}]:[]),...(controls.minValue!==''?[{id:'min',label:`Min ${controls.minValue}`,clear:()=>update({minValue:''})}]:[]),...(controls.maxValue!==''?[{id:'max',label:`Max ${controls.maxValue}`,clear:()=>update({maxValue:''})}]:[])];
-  return <section className="insight-card dataset-controls"><div className="table-controls"><label className="search-box"><Search size={16}/><input aria-label="Search dataset" value={controls.search} onChange={event=>update({search:event.target.value})} placeholder="Search records"/></label>{categoryColumns.map(column=><label className="filter-box" key={column}><Filter size={14}/><select aria-label={`Filter ${column}`} value={controls.filters[column]||''} onChange={event=>update({filters:{...controls.filters,[column]:event.target.value}})}><option value="">All {column}</option>{(summary?.categories[column]||[]).map(value=><option key={value} value={value}>{value}</option>)}</select></label>)}<label className="filter-box"><Filter size={14}/><select aria-label="More category filters" value={controls.categoryColumn} onChange={event=>update({categoryColumn:event.target.value,categoryValue:''})}><option value="">More filters</option>{(summary?.types.text||[]).filter(column=>!categoryColumns.includes(column)).map(column=><option key={column}>{column}</option>)}</select></label>{controls.categoryColumn&&<input className="filter-box" aria-label={`Filter value for ${controls.categoryColumn}`} list="more-filter-values" value={controls.categoryValue} onChange={event=>update({categoryValue:event.target.value})} placeholder="Value"/>}<datalist id="more-filter-values">{(summary?.categories[controls.categoryColumn]||[]).map(value=><option key={value} value={value}/>)}</datalist><label className="filter-box">Date<select aria-label="Date range column" value={controls.dateColumn} onChange={event=>update({dateColumn:event.target.value,dateFrom:'',dateTo:''})}><option value="">Off</option>{(summary?.types.date||[]).map(column=><option key={column}>{column}</option>)}</select></label>{controls.dateColumn&&<><input className="filter-box" type="date" aria-label="Start date" value={controls.dateFrom} onChange={event=>update({dateFrom:event.target.value})}/><input className="filter-box" type="date" aria-label="End date" value={controls.dateTo} onChange={event=>update({dateTo:event.target.value})}/></>}<label className="filter-box">Number<select aria-label="Number range column" value={controls.numberColumn} onChange={event=>update({numberColumn:event.target.value,minValue:'',maxValue:''})}><option value="">Off</option>{(summary?.types.numeric||[]).map(column=><option key={column}>{column}</option>)}</select></label>{controls.numberColumn&&<><input className="filter-box range-input" type="number" aria-label="Minimum value" placeholder="Min" value={controls.minValue} onChange={event=>update({minValue:event.target.value})}/><input className="filter-box range-input" type="number" aria-label="Maximum value" placeholder="Max" value={controls.maxValue} onChange={event=>update({maxValue:event.target.value})}/></>}<button className="insight-button" onClick={()=>update({search:'',categoryColumn:'',categoryValue:'',filters:{},dateColumn:'',dateFrom:'',dateTo:'',numberColumn:'',minValue:'',maxValue:''})}>Reset all filters</button></div><div className="filter-summary"><b>{number(summaryCount??0)}</b> of {number(totalCount??0)} records{chips.map(chip=><button key={chip.id} className="filter-chip" onClick={chip.clear}>{chip.label} ×</button>)}</div></section>;
+  const variable=column=>(summary.categories[column]?.length||0)>1;
+  const priority=[summary?.statusColumn,...categoryColumns.filter(variable)].filter(column=>categoryColumns.includes(column));
+  const ordered=[...new Set([...priority,...categoryColumns])];
+  const primary=ordered.slice(0,3),extra=ordered.slice(3);
+  const dated=key=>controls[key]?readableDate(controls[key]):'';
+  const chips=Object.entries(controls.filters).filter(([,value])=>value).map(([column,value])=>({id:`filter-${column}`,label:`${column}: ${value}`,clear:()=>update({filters:{...controls.filters,[column]:''}})}));
+  for(const [key,label] of [
+    ['categoryValue',`${controls.categoryColumn}: ${controls.categoryValue}`],['search',`Search: ${controls.search}`],
+    ['dateFrom',`${controls.dateColumn} from ${dated('dateFrom')}`],['dateTo',`${controls.dateColumn} to ${dated('dateTo')}`],
+    ['minValue',`${controls.numberColumn} minimum ${controls.minValue}`],['maxValue',`${controls.numberColumn} maximum ${controls.maxValue}`]
+  ])if(controls[key]!=='')chips.push({id:key,label,clear:()=>update({[key]:''})});
+
+  function categoryFilter(column){
+    const value=controls.filters[column]||'';
+    const values=summary?.categories[column]||[];
+    return <label className="visual-field" key={column}>{column}<select aria-label={`Filter ${column}`} value={value} onChange={event=>update({filters:{...controls.filters,[column]:event.target.value},...(controls.categoryColumn===column?{categoryColumn:'',categoryValue:''}:{})})}>
+      <option value="">All values</option>{value&&!values.includes(value)&&<option>{value}</option>}{values.map(value=><option key={value}>{value}</option>)}
+    </select></label>;
+  }
+  const fieldOptions=columns=>columns?.map(column=><option key={column}>{column}</option>);
+  return <div className="visual-filters" aria-labelledby="active-filters-title">
+    <div className="visual-filter-heading"><h3 id="active-filters-title">Active filters</h3><button className="insight-button" disabled={!chips.length} onClick={()=>update(filterPayload(emptyControls(controls.sheet)))}>Reset all filters</button></div>
+    <div className="visual-fields primary-filters">
+      <label className="visual-field">Search records<span className="visual-search"><Search size={15}/><input aria-label="Search dataset" value={controls.search} onChange={event=>update({search:event.target.value})} placeholder="Search all columns"/></span></label>
+      {primary.map(categoryFilter)}
+    </div>
+    <details className="advanced-filters"><summary>Advanced filters</summary>
+      <div className="visual-fields">
+        {extra.map(categoryFilter)}
+        <label className="visual-field">Exact match column<select aria-label="More category filters" value={controls.categoryColumn} onChange={event=>update({categoryColumn:event.target.value,categoryValue:''})}><option value="">Off</option>{fieldOptions(summary?.columns)}</select></label>
+        {controls.categoryColumn&&<label className="visual-field">Value for {controls.categoryColumn}<input value={controls.categoryValue} list="more-filter-values" onChange={event=>update({categoryValue:event.target.value})} placeholder="Enter exact value"/></label>}
+        <datalist id="more-filter-values">{(summary?.categories[controls.categoryColumn]||[]).map(value=><option key={value} value={value}/>)}</datalist>
+        <label className="visual-field">Date range column<select value={controls.dateColumn} onChange={event=>update({dateColumn:event.target.value,dateFrom:'',dateTo:''})}><option value="">Off</option>{fieldOptions(summary?.types.date)}</select></label>
+        {controls.dateColumn&&<>
+          <label className="visual-field">{controls.dateColumn} from<input type="date" value={controls.dateFrom} onChange={event=>update({dateFrom:event.target.value})}/></label>
+          <label className="visual-field">{controls.dateColumn} to<input type="date" value={controls.dateTo} onChange={event=>update({dateTo:event.target.value})}/></label>
+        </>}
+        <label className="visual-field">Number range column<select value={controls.numberColumn} onChange={event=>update({numberColumn:event.target.value,minValue:'',maxValue:''})}><option value="">Off</option>{fieldOptions(summary?.types.numeric)}</select></label>
+        {controls.numberColumn&&<>
+          <label className="visual-field">{controls.numberColumn} minimum<input type="number" step="any" value={controls.minValue} onChange={event=>update({minValue:event.target.value})}/></label>
+          <label className="visual-field">{controls.numberColumn} maximum<input type="number" step="any" value={controls.maxValue} onChange={event=>update({maxValue:event.target.value})}/></label>
+        </>}
+      </div>
+    </details>
+    <div className="filter-summary">{summaryCount!=null&&totalCount!=null&&<span><b>{number(summaryCount)}</b> of {number(totalCount)} records</span>}{chips.length?chips.map(chip=><button type="button" key={chip.id} className="filter-chip" onClick={chip.clear} aria-label={`Remove filter ${chip.label}`}>{chip.label} ×</button>):<span className="no-filters">No filters applied</span>}</div>
+  </div>;
 }
 
-function CategoryChart({data,type,valueKey,valueLabel,onSelect}){
-  if(type==='donut')return <div className="pie-layout"><ResponsiveContainer width="54%" height={240}><PieChart><Pie isAnimationActive={false} data={data} dataKey={valueKey} nameKey="name" innerRadius={56} outerRadius={88} paddingAngle={2}>{data.map((row,index)=><Cell key={row.name} fill={colors[index%colors.length]} cursor="pointer" onClick={()=>onSelect(row.name)}/>)}</Pie><Tooltip formatter={value=>number(value)}/></PieChart></ResponsiveContainer><div className="pie-legend">{data.map((row,index)=><button key={row.name} onClick={()=>onSelect(row.name)}><i style={{background:colors[index%colors.length]}}/><span>{row.name}</span><b>{number(row[valueKey])}</b></button>)}</div></div>;
-  const horizontal=type==='horizontal-bar';
-  return <ResponsiveContainer width="100%" height={265}><BarChart accessibilityLayer data={data} layout={horizontal?'vertical':'horizontal'} margin={{top:8,right:12,left:horizontal?32:-12,bottom:0}}><CartesianGrid strokeDasharray="3 3" vertical={!horizontal} horizontal={horizontal} stroke="#eeeaf5"/>{horizontal?<><XAxis type="number" tick={{fontSize:12}}/><YAxis type="category" dataKey="name" width={116} tick={{fontSize:12}}/></>:<><XAxis dataKey="name" tick={{fontSize:12}} tickFormatter={value=>value.length>15?`${value.slice(0,14)}…`:value}/><YAxis allowDecimals={false} tick={{fontSize:12}}/></>}<Tooltip formatter={value=>number(value)}/><Bar isAnimationActive={false} dataKey={valueKey} name={valueLabel} radius={horizontal?[0,6,6,0]:[7,7,0,0]}>{data.map((row,index)=><Cell key={row.name} fill={colors[index%colors.length]} cursor="pointer" onClick={()=>onSelect(row.name)}/>)}</Bar></BarChart></ResponsiveContainer>;
-}
 function Kpi({icon,label,value,tint,hint}){return <article className="insight-kpi"><div className={`kpi-icon ${tint}`}>{icon}</div><div><span title={label}>{label}</span><strong>{value}</strong><small>{hint}</small></div></article>;}
-function ChartCard({title,subtitle,mark,icon,className='',children}){return <div className={`insight-card chart-card ${className}`}><div className="insight-card-title"><div><h2>{title}</h2><p>{subtitle}</p></div><span className={`chart-mark ${mark}`}>{icon}</span></div>{children}</div>;}
-function ChartEmpty({text}){return <div className="chart-empty"><div><BarChart3 size={21}/></div><span>{text}</span></div>;}

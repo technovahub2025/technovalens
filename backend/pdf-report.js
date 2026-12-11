@@ -1,4 +1,6 @@
 import PDFDocument from 'pdfkit';
+import {describeVisualFilters,visualColors} from './visual-analytics.js';
+import {drawReportVisual,visualCaption,visualNumber} from './pdf-visuals.js';
 
 const colors=['#8052d6','#4385f5','#19b8a6','#ff9a55','#ed6aaf'];
 const number=value=>value==null?'N/A':new Intl.NumberFormat('en-IN',{maximumFractionDigits:4}).format(value);
@@ -61,13 +63,45 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
   };
 
   style(25,true,'#29243a');text('Dataset report',left,y);y+=38;
-  paragraph(`Workbook: ${doc.name}\nWorksheet: ${sheet.name}\nGenerated (UTC): ${generatedAt}`,{size:9});
+  const generated=new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone:'UTC'}).format(new Date(generatedAt));
+  paragraph(`Workbook: ${doc.name}\nWorksheet: ${sheet.name}\nGenerated (UTC): ${generated}`,{size:9});
   heading('Executive summary',60);
   paragraph(`${number(stats.rowCount)} matching records across ${number(stats.columnCount)} columns in this worksheet (${number(stats.totalRowCount)} records before filters). Calculations use the complete selected data; no generated estimates.`);
   const metrics=[['Records',number(stats.rowCount)],['Columns',number(stats.columnCount)],['Complete cells',stats.completeness==null?'N/A':`${number(stats.completeness)}%`],['Missing cells',number(stats.missingValues)],['Duplicate rows',number(stats.duplicateRows)],['Workbook sheets',number(doc.sheets.length)]];
-  cards(metrics);
-  if(stats.kpis?.length)cards(stats.kpis.map(kpi=>[kpi.label,formatReportValue(kpi.value,kpi.column)]));
+  if(!stats.visuals)cards(metrics);
+  if(stats.kpis?.length)cards(stats.kpis.map(kpi=>[kpi.label,typeof kpi.value==='string'?kpi.value:formatReportValue(kpi.value,kpi.column)]));
 
+  if(stats.visuals){
+    heading('Active filters',22);
+    const filters=describeVisualFilters(stats.filters||{});
+    paragraph(filters.length?filters.join('  |  '):'None',{size:9});
+    for(const visual of stats.visuals){
+      const circular=['pie','donut'].includes(visual.type),scatter=visual.type==='scatter';
+      const height=visual.type==='horizontal-bar'?Math.max(185,visual.rows.length*15+39):circular?185:196;
+      const hasValues=visual.rows.some(row=>scatter||row.values.some(value=>value!==null));
+      const drawable=hasValues&&!visual.message;
+      room(drawable?height+73+(visual.compareColumn?15*visual.series.length:0):90);
+      heading(visual.title,30);
+      paragraph(visualCaption(visual),{size:9});
+      if(!drawable){paragraph(visual.message||'No matching values for this chart.');continue;}
+      if(visual.compareColumn){
+        for(const [index,label] of visual.series.entries()){
+          room(16);pdf.circle(left+4,y+5,3).fill(visualColors[index]);style(9);
+          text(label,left+13,y,width-13,{height:13,ellipsis:true});y+=15;
+        }
+      }
+      room(height);drawReportVisual(pdf,visual,{left,y,width,height,text,style});y+=height+8;
+      if(circular&&visual.rows.some(row=>row.combined))paragraph('Other groups sums their individual plotted values. Percentages use the full total.',{size:9});
+      if(!circular||visual.rows.some(row=>row.label.length>45)){
+        heading('Plotted values',22);
+        for(const row of visual.rows){
+          const value=scatter?`${visualNumber(row.x)}, ${visualNumber(row.y)}${visual.compareColumn?` (${visual.series[row.series]})`:''}`:
+            `${row.label}: ${row.values.map((entry,index)=>`${visual.compareColumn?`${visual.series[index]} `:''}${visualNumber(entry)}`).join('  |  ')}${circular?` (${visualNumber(row.percent)}%)`:''}`;
+          paragraph(value,{size:9});
+        }
+      }
+    }
+  }else{
   if(stats.charts.bar.data.length){
     const valueKey=stats.charts.bar.valueKey||'count',data=stats.charts.bar.data,max=Math.max(...data.map(row=>row[valueKey]||0),1);
     style(9);const layouts=data.map(row=>({...row,height:Math.min(48,Math.max(24,measure(row.name,132)+6))}));
@@ -113,9 +147,14 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
     y=chartBottom+30;paragraph('Monthly sums of numeric values; latest 24 populated months.',{size:9});
   }
   if(!stats.charts.bar.data.length&&!stats.charts.trend.data.length){heading('Charts');paragraph('No suitable category or date/numeric columns are available for charts.');}
+  }
   heading('Business insights',40);stats.findings.forEach(finding=>paragraph(`- ${finding}`));
+  for(const insight of stats.aiInsights||[]){
+    paragraph(insight.text);
+    paragraph(insight.evidence.map(fact=>`${fact.label}: ${visualNumber(fact.value)}`).join('  |  '),{size:9});
+  }
   heading('Method and data quality',40);stats.warnings.forEach(warning=>paragraph(warning,{size:9}));
-  if(Object.keys(stats.filters||{}).length)paragraph(`Filters: ${JSON.stringify(stats.filters)}`,{size:9});
+  if(!stats.visuals&&Object.keys(stats.filters||{}).length)paragraph(`Filters: ${JSON.stringify(stats.filters)}`,{size:9});
   if(stats.columns.some(column=>/\bINR\b|₹|%|\bpercent(?:age)?\b/i.test(column)))paragraph('Units follow explicit column labels. INR denotes Indian rupees; percentages retain the stored percentage-point values without rescaling.',{size:9});
 
   // Table rows are measured with the same font/line height used to draw them.
