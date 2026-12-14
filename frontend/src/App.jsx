@@ -2,14 +2,14 @@ import { workspaceFailureMessage } from "./workspace.js";
 import { api, apiFetch } from "./api.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, BarChart3, Bot, ChevronDown, CircleHelp, CloudUpload,
+  Activity, CloudUpload,
   FileSpreadsheet, FileText, Files, LayoutDashboard,
   MessageSquareText, LogOut, Send, Settings,
   Sparkles, Trash2, X
 } from "lucide-react";
+import WorkspaceDashboard,{QuickActions} from './WorkspaceDashboard.jsx';
 import AnalyticsReports from "./AnalyticsReports.jsx";
 import BrandLogo from "./BrandLogo.jsx";
-import brandEye from "./assets/technovalens-eye.png";
 import { loadConversation, initialPage } from './conversation-client.js';
 import { validateFileMetadata, validateUpload, fileDimensions } from "./api-contracts.js";
 import {useLocalGreeting} from './useDashboard.jsx';
@@ -150,6 +150,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
     setActive(page);
   };window.addEventListener('hashchange',navigate);return()=>window.removeEventListener('hashchange',navigate);},[]);
 
+  useEffect(()=>{window.scrollTo(0,0);},[active]);
   const [file, setFile] = useState(null);
   const [fileInfo, setFileInfo] = useState(null);
   const [chatWorksheets,setChatWorksheets]=useState(()=>{try{const stored=JSON.parse(localStorage.getItem(storageKey('chatWorksheets'))||'{}');return stored&&typeof stored==='object'&&!Array.isArray(stored)?stored:{};}catch{return {};}});
@@ -159,6 +160,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
     setChatWorksheets(previous=>{const next={...previous,[fileInfo.fileId]:name||null};try{localStorage.setItem(storageKey('chatWorksheets'),JSON.stringify(next));}catch{}return next;});
   }
   const [preview, setPreview] = useState([]);
+  const previewHeading=useRef(null);
 
   const [question, setQuestion] = useState("");
 
@@ -188,6 +190,9 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
   const [dragging, setDragging] = useState(false);
   const [notice, setNotice] = useState("");
+  useEffect(()=>{
+    if(active!=="My Documents")setNotice(current=>current.startsWith("Successfully uploaded ")?"":current);
+  },[active]);
 
   const inputRef = useRef(null);
   const busyRef = useRef(false);
@@ -251,6 +256,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
       setCurrentConversationId(chat.id);
       setIsGeneralChat(chat.fileId === null);
       setFileInfo(document);
+      if(document?.kind==="spreadsheet"&&!options.initial)selectWorkbook(document.fileId);
       setFile(null);
       setPreview(Array.isArray(document?.preview) ? document.preview : []);
       if(recoveryMessage)setNotice(recoveryMessage);
@@ -292,7 +298,12 @@ export default function App({authUser,onLogout,onManageRecovery}) {
   // OPEN DOCUMENT
   // =====================================================
 
-  async function openDocument(document) {
+  function selectWorkbook(id){
+    setSelectedWorkbookId(id);
+    try {localStorage.setItem(storageKey("selectedWorkbookId"),id);}catch{/* Storage is optional. */}
+  }
+
+  async function openDocument(document,active="My Documents") {
     try {
       let chat = conversations.find(
         item => item.fileId === document.fileId
@@ -309,9 +320,8 @@ export default function App({authUser,onLogout,onManageRecovery}) {
         await refreshPersistentLists();
       }
 
-      await restoreConversation(chat, {
-        active: "My Documents"
-      });
+      await restoreConversation(chat,{active});
+      if(active==="My Documents")requestAnimationFrame(()=>previewHeading.current?.focus());
 
     } catch (error) {
       setNotice(
@@ -357,7 +367,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           // Browser storage may be disabled.
         }
 
-        if(selectedId)await restoreConversation({id:selectedId},{active:initialPage(window.location)});
+        if(selectedId)await restoreConversation({id:selectedId},{active:initialPage(window.location),initial:true});
 
       } catch (error) {
         if (!cancelled) {
@@ -943,7 +953,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
         <div className="brand">
           <BrandLogo className="sidebar-logo" />
-          <img className="sidebar-eye" src={brandEye} width={64} height={64} alt="" />
+          <button className="icon-button mobile-logout" aria-label="Sign out on mobile" onClick={onLogout}><LogOut size={18}/></button>
         </div>
 
         <div className="workspace-label">
@@ -958,14 +968,11 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                 active === label ? "active" : ""
               }`}
               onClick={() => setActive(label)}
-              aria-label={label}
+              aria-label={label} title={label} aria-current={active===label?"page":undefined}
             >
               <Icon size={18} />
               <span>{label}</span>
 
-              {label === "AI Assistant" && (
-                <i className="new-dot" />
-              )}
             </button>
           ))}
         </nav>
@@ -1003,7 +1010,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
         <div className="sidebar-bottom">
 
-          <button className="nav-item" onClick={onManageRecovery} title="Account Security">
+          <button className="nav-item" onClick={onManageRecovery} title="Settings" aria-label="Settings">
             <Settings size={18} />
             <span>Settings</span>
           </button>
@@ -1012,7 +1019,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
             <div className="avatar">TV</div>
 
             <div>
-              <b>{authUser?.username||'Account'}</b>
+              <b title={authUser?.username}>{authUser?.username||'Account'}</b>
               <small>Private workspace</small>
             </div>
 
@@ -1026,55 +1033,23 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
       <main className="main">
 
-        <header className="topbar">
-          <BrandLogo className="topbar-logo" />
-          <div className="crumb">
-            Workspace <span>/</span> <b>{active}</b>
-          </div>
-
-          <div className="top-actions">
-            <button className="icon-button">
-              <CircleHelp size={19} />
-            </button>
-
-            <div className="top-avatar">TV</div>
-          </div>
-        </header>
-
         <div className="page">
-          <label className="mobile-conversations">Conversation
-            <select aria-label="Saved conversation" value={currentConversationId||''} disabled={loadingConversation||Boolean(uploadControllerRef.current)} onChange={event=>{if(event.target.value)restoreConversation({id:event.target.value});}}>
-              <option value="">Choose saved conversation</option>
-              {conversations.map(chat=><option key={chat.id} value={chat.id}>{safeText(chat.title,'Conversation')}</option>)}
-            </select>
-          </label>
-
           {/* WELCOME */}
 
           <div className="welcome-row">
 
             <div>
-              <div className="eyebrow">
-                <span className="eyebrow-dot" />
-                AI-POWERED DATA WORKSPACE
-              </div>
-
-              <h1>
-                {active === "Dashboard"
-                  ? greeting
-                  : active}
-              </h1>
-
+              <h1>{active}</h1>
               <p className="subheading">
-                {active === "My Documents"
-                  ? "Upload, organize and explore your documents."
-                  : active === "AI Assistant"
-                      ? "Ask questions about your spreadsheets and PDFs."
-                    : "Turn your spreadsheets into clear answers and actionable insights."}
+                {active==="Dashboard" ? <><span className="greeting">{greeting}</span> Here is your workspace activity.</>
+                  : active==="My Documents" ? "Upload, preview and manage your spreadsheets and PDFs."
+                  : active==="AI Assistant" ? "Ask questions about a document or start a general conversation."
+                  : "Ask a question or build a report with worksheet filters and charts."}
               </p>
             </div>
-
-            <button
+            <div className="page-actions">
+            {active==="Dashboard"&&<QuickActions navigate={setActive}/>}
+            {active!=="My Documents"&&<button
               className="primary-button upload-button"
               onClick={() => inputRef.current?.click()}
               disabled={busy}
@@ -1084,8 +1059,8 @@ export default function App({authUser,onLogout,onManageRecovery}) {
               {busy
                 ? `Uploading ${progress}%`
                 : "Upload file"}
-            </button>
-
+            </button>}
+            </div>
             <input
               ref={inputRef}
               type="file"
@@ -1099,13 +1074,20 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
           </div>
 
+          {active==="AI Assistant"&&<label className="mobile-conversations">Conversation
+            <select aria-label="Saved conversation" value={currentConversationId||''} disabled={loadingConversation||Boolean(uploadControllerRef.current)} onChange={event=>{if(event.target.value)restoreConversation({id:event.target.value});}}>
+              <option value="">Choose saved conversation</option>
+              {conversations.map(chat=><option key={chat.id} value={chat.id}>{safeText(chat.title,'Conversation')}</option>)}
+            </select>
+          </label>}
+
           {/* NOTIFICATIONS */}
 
           {notice && (
-            <div className="notice">
+            <div className="notice" role="status">
               <span>{safeText(notice)}</span>
 
-              <button onClick={() => setNotice("")}>
+              <button aria-label="Dismiss notification" onClick={() => setNotice("")}>
                 <X size={15} />
               </button>
             </div>
@@ -1125,7 +1107,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
             </div>
           )}
 
-          {processStage && !(active === "AI Assistant" && chatControllerRef.current) && (
+          {processStage && processStage!=="Completed" && !(active === "AI Assistant" && chatControllerRef.current) && (
             <div
               className="processing-status"
               role="status"
@@ -1154,16 +1136,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                 <div className="card-heading">
 
                   <div>
-                    <div className="heading-icon purple">
-                      <Bot size={19} />
-                    </div>
-
-                    <div>
-                      <h3>TechnoVaLens AI</h3>
-                      <p>
-                        {fileInfo ? "Ask questions about your spreadsheet or PDF." : "Ask a question or upload a spreadsheet or PDF."}
-                      </p>
-                    </div>
+                    <h2>{fileInfo?"Document chat":"General chat"}</h2>
                   </div>
 
                   <button type="button" className="text-button" onClick={startGeneralChat} disabled={busy || loadingWorkspace || loadingConversation || Boolean(uploadControllerRef.current)}>
@@ -1174,6 +1147,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                 <div className="chat-messages">
 
+                  {!messages.length&&!loadingConversation&&!busy&&<p className="chat-empty">{fileInfo?"Choose a suggested question or type your own below.":"Type a question below to start a conversation."}</p>}
                   {messages.map((m, i) => (
                     <div
                       key={i}
@@ -1239,6 +1213,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                   onSubmit={askQuestion}
                 >
                   <input
+                    aria-label="Message AI Assistant"
                     value={question}
                     onChange={e => setQuestion(e.target.value)}
                     placeholder={fileInfo ? "Ask about your file…" : "Ask TechnoVaLens AI…"}
@@ -1255,13 +1230,13 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                 </form>
 
                 <div className="suggestions">
-                  <span>Try asking:</span>
+                  <span>Try asking</span>
 
-                  {[
+                  {(fileInfo?.kind==="pdf"?["Summarise this PDF","What are the key findings?"]:!fileInfo?["How can I analyse a spreadsheet?","What can I do with a PDF?"]:[
                     "How many rows are there?",
                     "Summarise this sheet",
                     "Show the highest value"
-                  ].map(x => (
+                  ]).map(x => (
                     <button
                       key={x}
                       onClick={() => setQuestion(x)}
@@ -1299,7 +1274,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                         <div className="side-divider" />
 
                         <label className="chat-worksheet">Selected worksheet
-                          <select aria-label="Chat worksheet" value={selectedSheet||''} disabled={busy||loadingConversation} onChange={event=>selectChatWorksheet(event.target.value)}>
+                          <select title={selectedSheet||"Choose a worksheet"} aria-label="Chat worksheet" value={selectedSheet||''} disabled={busy||loadingConversation} onChange={event=>selectChatWorksheet(event.target.value)}>
                             <option value="">Choose a worksheet</option>
                             {(fileInfo.sheetNames||[]).map(name=><option key={name} value={name}>{name}</option>)}
                           </select>
@@ -1328,25 +1303,6 @@ export default function App({authUser,onLogout,onManageRecovery}) {
             /* ================================================= */
 
             <section className="content-card">
-
-              <div className="section-title">
-
-                <div>
-                  <h3>Your files</h3>
-                  <p>
-                    Upload, organize and explore your documents.
-                  </p>
-                </div>
-
-                <button
-                  className="secondary-button"
-                  onClick={() => inputRef.current?.click()}
-                >
-                  <CloudUpload size={16} />
-                  Browse files
-                </button>
-
-              </div>
 
               <div
                 className={`dropzone ${
@@ -1402,7 +1358,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
               <div className="saved-files">
 
-                <h3>Previously uploaded files</h3>
+                <h2>Saved documents</h2>
 
                 {loadingWorkspace ? (
 
@@ -1424,7 +1380,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                       <div className="file-meta">
 
-                        <b>
+                        <b title={document.fileName}>
                           {safeText(document.fileName)}
                         </b>
 
@@ -1438,13 +1394,17 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                       </div>
 
+                      <div className="file-actions">
+                      {document.kind==="spreadsheet"&&<button className="text-button" onClick={()=>{selectWorkbook(document.fileId);setActive("Reports");}}>Report</button>}
+                      <button className="text-button" disabled={loadingConversation} onClick={()=>openDocument(document,"AI Assistant")}>Ask AI</button>
                       <button
                         className="text-button"
                         disabled={loadingConversation}
                         onClick={() => openDocument(document)}
                       >
-                        Open
+                        Preview
                       </button>
+                      </div>
 
                     </div>
                   ))
@@ -1463,7 +1423,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
 
                 <>
 
-                  <div className="file-row">
+                  <div className="file-row preview-heading" tabIndex={-1} ref={previewHeading}>
 
                     <div className="file-symbol">
                       {fileInfo.kind === "pdf"
@@ -1472,8 +1432,7 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                     </div>
 
                     <div className="file-meta">
-
-                      <b>{safeText(fileInfo.fileName)}</b>
+                      <b title={fileInfo.fileName}>Preview of {safeText(fileInfo.fileName)}</b>
 
                       <small>
                         {safeText(fileInfo.type)}
@@ -1486,10 +1445,6 @@ export default function App({authUser,onLogout,onManageRecovery}) {
                       </small>
 
                     </div>
-
-                    <span className="file-status">
-                      Uploaded
-                    </span>
 
                     <button
                       className="remove-file"
@@ -1584,72 +1539,18 @@ export default function App({authUser,onLogout,onManageRecovery}) {
           ) : active === "Dashboard" ? (
 
             /* ================================================= */
-            /* DASHBOARD */
-            /* ================================================= */
-
-            <>
-
-              <AnalyticsReports
-                page="Dashboard"
-                files={documents}
-                selectedId={selectedWorkbookId}
-                onSelect={id => {
-                  setSelectedWorkbookId(id);
-                  try { localStorage.setItem(storageKey('selectedWorkbookId'), id); } catch { /* Storage may be disabled. */ }
-                }}
-              />
-
-            </>
-
-          ) : active === "Reports" ? (
-
-            <AnalyticsReports
-              page={active}
-              files={documents}
-              selectedId={selectedWorkbookId}
-              onSelect={id => {
-                setSelectedWorkbookId(id);
-                try { localStorage.setItem(storageKey('selectedWorkbookId'), id); } catch { /* Storage may be disabled. */ }
-              }}
-            />
+            <WorkspaceDashboard documents={documents} conversations={conversations}
+              openDocument={openDocument} restoreConversation={restoreConversation} disabled={loadingWorkspace||loadingConversation||busy}/>
 
           ) : (
-
-            /* ================================================= */
-            /* OTHER PAGES */
-            /* ================================================= */
-
-            <section className="content-card placeholder">
-
-              <div className="empty-icon">
-                <BarChart3 size={26} />
-              </div>
-
-              <h3>{active} is coming next</h3>
-
-              <p>
-                This section will be connected to your uploaded
-                workbook in the next development phase.
-              </p>
-
-              <button
-                className="primary-button"
-                onClick={() => setActive("Dashboard")}
-              >
-                Back to dashboard
-              </button>
-
-            </section>
+            <AnalyticsReports
+              loading={loadingWorkspace}
+              files={documents}
+              selectedId={selectedWorkbookId}
+              onSelect={selectWorkbook}
+            />
 
           )}
-
-          {/* FOOTER */}
-
-          <footer>
-            © 2026 TECHNOVALENS
-            <span>Intelligent Excel. Clearer decisions.</span>
-          </footer>
-
         </div>
       </main>
     </div>

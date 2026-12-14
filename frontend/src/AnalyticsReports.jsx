@@ -3,7 +3,7 @@ import axios from "axios";
 import { api } from "./api.js";
 import { workspaceFailureMessage } from "./workspace.js";
 import { validateAnalysis, validatePreview } from "./api-contracts.js";
-import { Activity, CalendarDays, ChevronLeft, ChevronRight, Download, FileSpreadsheet, Filter, LoaderCircle, Search, Settings2, Sparkles, Table2 } from "lucide-react";
+import { Activity, ChevronLeft, ChevronRight, Download, FileSpreadsheet, Filter, LoaderCircle, Search, Settings2, Sparkles, Table2 } from "lucide-react";
 import { defaultVisuals, normalizeVisual, VisualBuilder, VisualCard } from "./VisualAnalytics.jsx";
 import QuestionReport from './QuestionReport.jsx';
 
@@ -27,12 +27,27 @@ function recommendedIds(configuration,summary){
   return makeKpis(summary).slice(0,Math.min(5,summary.statusColumn?5:3)).map(item=>item.id);
 }
 
-export default function AnalyticsReports({page,files,selectedId,onSelect}){
+export default function AnalyticsReports({loading,files,selectedId,onSelect}){
   const workbooks=files.filter(file=>file.kind==='spreadsheet');
   const workbook=workbooks.find(file=>file.fileId===selectedId)||workbooks[0];
   useEffect(()=>{if(workbook&&workbook.fileId!==selectedId)onSelect(workbook.fileId);},[workbook?.fileId,selectedId,onSelect]);
-  if(!workbook)return <div className="insights-page"><div className="insights-heading"><h1>{page}</h1></div><div className="insight-empty"><div><FileSpreadsheet size={32}/></div><h2>Your data, brought to life</h2><p>Upload an Excel workbook or CSV from My Documents to explore verified metrics and reports.</p></div></div>;
-  return <WorkbookView key={`${workbook.fileId}:${page}`} page={page} workbook={workbook} workbooks={workbooks} onSelect={onSelect}/>;
+  const [manual,setManual]=useState(false);
+  const tabs=["AI Visual Reports","Manual Analytics"];
+  return <>
+    <div role="tablist" aria-label="Report mode" className="report-tabs">
+      {tabs.map((name,index)=><button type="button" key={name} role="tab" id={"mode-"+index} aria-selected={Number(manual)===index} aria-controls="report-panel"
+        tabIndex={Number(manual)===index?0:-1} onClick={()=>setManual(Boolean(index))}
+        onKeyDown={event=>{if(["ArrowLeft","ArrowRight","Home","End"].includes(event.key)){
+          event.preventDefault();const next=event.key==="Home"?0:event.key==="End"?1:1-index;
+          setManual(Boolean(next));document.getElementById("mode-"+next).focus();
+        }}}>{name}</button>)}
+    </div>
+    <div id="report-panel" role="tabpanel" aria-labelledby={"mode-"+Number(manual)}>
+      {loading?<p role="status">Loading workbooks…</p>:workbook?
+        <WorkbookView key={workbook.fileId} manual={manual} workbook={workbook} workbooks={workbooks} onSelect={onSelect}/>:
+        <div className="insight-empty"><h2>No spreadsheets yet</h2><p>Upload an Excel or CSV file to create a report.</p></div>}
+    </div>
+  </>;
 }
 
 const cachedInsights=new Map();
@@ -47,7 +62,7 @@ const selectedSheet=(workbook,key)=>{
   return workbook.sheetNames.includes(saved)?saved:workbook.sheetNames[0]||'';
 };
 
-function WorkbookView({page,workbook,workbooks,onSelect}){
+function WorkbookView({manual,workbook,workbooks,onSelect}){
   const fileKey=`technovalens.analysis.${workbook.fileId}`;
   const [controls,setControls]=useState(()=>loadControls(fileKey,selectedSheet(workbook,fileKey)));
   const [summary,setSummary]=useState(null),[table,setTable]=useState(null),[schema,setSchema]=useState(null);
@@ -58,7 +73,6 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
   const [loading,setLoading]=useState(true),[tableLoading,setTableLoading]=useState(true),[error,setError]=useState(''),[exporting,setExporting]=useState(''),[retry,setRetry]=useState(0);
   const [active,setActive]=useState(0);
   const [chartResult,setChartResult]=useState(null);
-  const isReport=page==='Reports';
   const filterKey=JSON.stringify({sheet:controls.sheet,...filterPayload(controls)});
   const [queryKey,setQueryKey]=useState(filterKey);
   const {sheet,...filters}=useMemo(()=>JSON.parse(queryKey),[queryKey]);
@@ -73,7 +87,7 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
   const chartKey=JSON.stringify({automatic:true,visuals:controls.showManual?visuals:[],windows:controls.autoWindows});
   const renderedCharts=chartResult?.filterKey===queryKey&&chartResult?.chartKey===chartKey?chartResult:null;
   const autoKpis=renderedCharts?.kpis||[];
-  const manualKpis=controls.showManual?availableKpis.filter(item=>visibleKpis.includes(item.id)&&!autoKpis.some(card=>card.label===item.label)):[];
+  const manualKpis=controls.showManual||controls.customized?availableKpis.filter(item=>visibleKpis.includes(item.id)&&!autoKpis.some(card=>card.label===item.label)):[];
   const insightKey=`${workbook.fileId}:${queryKey}`;
 
   useEffect(()=>{
@@ -97,7 +111,7 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
     return()=>controller.abort();
   },[workbook.fileId,queryKey,retry]);
   useEffect(()=>{
-    if(isReport)return undefined;
+    if(!manual)return undefined;
     const controller=new AbortController();
     const sheet=controls.sheet;
     api.get(`/analytics/${workbook.fileId}/recommendations`,{params:{sheet},signal:controller.signal})
@@ -108,8 +122,9 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
           :previous);
       }).catch(()=>{});
     return()=>controller.abort();
-  },[workbook.fileId,controls.sheet,isReport]);
+  },[workbook.fileId,controls.sheet,manual]);
   useEffect(()=>{
+    if(!manual)return;
     const controller=new AbortController();
     setTableLoading(true);setTable(null);
     api.get(`/analytics/${workbook.fileId}/preview`,{params:{...analysisParams,page:pageNo,pageSize:12,sort,direction},signal:controller.signal})
@@ -117,9 +132,9 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
       .catch(err=>{if(!axios.isCancel(err))setError(workspaceFailureMessage(err)||err.response?.data?.error||err.message||'Could not load matching records.');})
       .finally(()=>{if(!controller.signal.aborted)setTableLoading(false);});
     return()=>controller.abort();
-  },[workbook.fileId,queryKey,pageNo,sort,direction,retry]);
+  },[workbook.fileId,queryKey,pageNo,sort,direction,retry,manual]);
   useEffect(()=>{
-    if(filterKey!==queryKey||!activeSchema?.columns.length)return undefined;
+    if(!manual||filterKey!==queryKey||!activeSchema?.columns.length)return undefined;
     const controller=new AbortController();
     const timer=setTimeout(()=>{
       api.post(`/analytics/${workbook.fileId}/visuals`,{filters,...JSON.parse(chartKey)},{params:{sheet},signal:controller.signal})
@@ -127,7 +142,7 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
         .catch(err=>{if(!axios.isCancel(err))setChartResult({filterKey:queryKey,chartKey,error:workspaceFailureMessage(err)||err.response?.data?.error||err.message||'Could not calculate the visualizations.'});});
     },100);
     return()=>{clearTimeout(timer);controller.abort();};
-  },[workbook.fileId,queryKey,filterKey,chartKey,activeSchema?.columns.length,retry]);
+  },[workbook.fileId,queryKey,filterKey,chartKey,activeSchema?.columns.length,retry,manual]);
   useEffect(()=>{
     setAiInsights(cachedInsights.get(insightKey)||null);setAiError('');setAiBusy(false);
     return()=>aiRequest.current?.abort();
@@ -150,7 +165,7 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
   function restoreDefault(){
     const config=validRecommendation?.configuration;
     const defaults=emptyControls(controls.sheet);
-    setControls(previous=>({...previous,visuals:defaultVisuals(activeSchema,defaults,config),visibleKpis:recommendedIds(config,summary)}));
+    setControls(previous=>({...previous,customized:true,visuals:defaultVisuals(activeSchema,defaults,config),visibleKpis:recommendedIds(config,summary)}));
     setActive(0);
   }
   function changeSheet(next){
@@ -204,19 +219,21 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
   }
 
   return <div className="insights-page" aria-busy={pending}>
-    <div className="insights-heading"><div><h1>{isReport?page:validRecommendation?.configuration?.title||page}</h1><p>{isReport?'Review and export visuals from your filtered worksheet.':'Explore relationships across your worksheet.'}</p></div>
-      <div className="insights-actions">
-        <label className="workbook-picker"><FileSpreadsheet size={17}/><select aria-label="Workbook" value={workbook.fileId} onChange={e=>onSelect(e.target.value)}>{workbooks.map(file=><option key={file.fileId} value={file.fileId}>{file.fileName}</option>)}</select></label>
-        <label className="workbook-picker"><Table2 size={16}/><select aria-label="Worksheet" value={controls.sheet} onChange={e=>changeSheet(e.target.value)}>{workbook.sheetNames.map(name=><option key={name}>{name}</option>)}</select></label>
-        {!isReport&&<button className="insight-button" aria-expanded={customizing} onClick={()=>setCustomizing(value=>!value)}><Settings2 size={16}/> Dashboard settings</button>}
-        {isReport&&<>
-          <button disabled={pending||!summary||!!exporting} className="insight-button" onClick={()=>download('xlsx')}><Download size={16}/>{exporting==='xlsx'?'Exporting…':'Excel'}</button>
-          <button disabled={pending||!summary||!!exporting||(visuals.length>0&&!renderedCharts?.visuals)} className="insight-button primary" onClick={()=>download('pdf')}><Download size={16}/>{exporting==='pdf'?'Exporting…':'Download PDF'}</button>
-        </>}
-      </div>
+    <div className="report-toolbar">
+      <label>Workbook<select aria-label="Workbook" title={workbook.fileName} value={workbook.fileId} onChange={e=>onSelect(e.target.value)}>{workbooks.map(file=><option key={file.fileId} value={file.fileId}>{file.fileName}</option>)}</select></label>
+      <label>Worksheet<select aria-label="Worksheet" title={controls.sheet} value={controls.sheet} onChange={e=>changeSheet(e.target.value)}>{workbook.sheetNames.map(name=><option key={name}>{name}</option>)}</select></label>
+      {manual&&<div className="insights-actions">
+        <button className="insight-button" aria-expanded={customizing} onClick={()=>setCustomizing(value=>!value)}><Settings2 size={16}/>KPI settings</button>
+        <button disabled={pending||!summary||!!exporting} className="insight-button" onClick={()=>download("xlsx")}><Download size={16}/>{exporting==="xlsx"?"Exporting…":"Excel"}</button>
+        <button disabled={pending||!summary||!!exporting||(visuals.length>0&&!renderedCharts?.visuals)} className="insight-button primary" onClick={()=>download("pdf")}><Download size={16}/>{exporting==="pdf"?"Exporting…":"Download PDF"}</button>
+      </div>}
+      <span className="analysis-status" role="status">{pending?<><LoaderCircle size={14} className="insight-spinner"/> Loading worksheet…</>:error?"Needs attention":"Analysis ready"}</span>
     </div>
-    <div className="insight-fileline"><FileSpreadsheet size={16}/><b>{workbook.fileName}</b><CalendarDays size={15}/><span>{isReport&&summary?`Generated ${new Date(summary.generatedAt).toLocaleString()}`:`Uploaded ${new Date(workbook.uploadedAt).toLocaleDateString()}`}</span><span className="analysis-status" role="status">{pending?<><LoaderCircle size={14} className="insight-spinner"/> Updating results…</>:error?'Needs attention':'Analysis ready'}</span></div>
-    {isReport&&<QuestionReport key={JSON.stringify([workbook.fileId,controls.sheet])} workbook={workbook} sheet={controls.sheet} schema={activeSchema}/>}
+    <div hidden={manual}>
+      {error&&<div role="alert" className="insight-error">{error}<button className="insight-button" onClick={()=>setRetry(value=>value+1)}>Retry</button></div>}
+      <QuestionReport key={controls.sheet} workbook={workbook} sheet={controls.sheet} schema={activeSchema}/>
+    </div>
+    {manual&&<>
     <section className="insight-card analysis-filters">
       <FilterControls controls={controls} summary={activeSchema} update={updateFilters} summaryCount={pending?null:summary?.rowCount} totalCount={activeSchema?.totalRowCount}/>
     </section>
@@ -225,9 +242,9 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
       <label className="manual-chart-toggle"><input type="checkbox" checked={controls.showManual} onChange={event=>setControls(previous=>({...previous,showManual:event.target.checked}))}/> Show manual charts alongside automatic charts</label>
       <VisualBuilder schema={activeSchema} visuals={visuals} active={activeVisual} onActive={setActive} onChange={updateVisual} onAdd={addVisual} onRemove={removeVisual}/>
     </details>
-    {!isReport&&customizing&&summary&&activeSchema&&<section className="insight-card customize-card"><div className="insight-card-title"><div><h2>Dashboard settings</h2><p>Choose KPI cards for this worksheet.</p></div></div>
-      <div className="customize-options"><fieldset><legend>Visible KPI cards</legend>{availableKpis.map(item=><label key={item.id}><input type="checkbox" checked={visibleKpis.includes(item.id)} onChange={e=>setControls(previous=>({...previous,visibleKpis:e.target.checked?[...visibleKpis,item.id]:visibleKpis.filter(id=>id!==item.id)}))}/>{item.label}</label>)}</fieldset></div>
-      <div className="customize-footer"><button className="insight-button" onClick={restoreDefault}>Restore recommended dashboard</button></div>
+    {customizing&&summary&&activeSchema&&<section className="insight-card customize-card"><div className="insight-card-title"><div><h2>Additional KPI cards</h2><p>Choose metrics to display alongside the automatic cards.</p></div></div>
+      <div className="customize-options"><fieldset><legend>Visible KPI cards</legend>{availableKpis.filter(item=>!autoKpis.some(card=>card.label===item.label)).map(item=><label key={item.id}><input type="checkbox" checked={visibleKpis.includes(item.id)} onChange={e=>setControls(previous=>({...previous,customized:true,visibleKpis:e.target.checked?[...visibleKpis,item.id]:visibleKpis.filter(id=>id!==item.id)}))}/>{item.label}</label>)}</fieldset></div>
+      <div className="customize-footer"><button className="insight-button" onClick={restoreDefault}>Restore recommendations</button></div>
     </section>}
     {(error||renderedCharts?.error)&&<div role="alert" className="insight-error">{error||renderedCharts.error} <button className="insight-button" onClick={()=>{setChartResult(null);setRetry(value=>value+1);}}>Retry</button></div>}
     {pending&&<div className="insight-loading" role="status"><LoaderCircle className="insight-spinner" size={24}/><span>Recalculating verified worksheet results…</span></div>}
@@ -251,6 +268,7 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
       <section className="insight-card preview-card"><div className="insight-card-title"><div><h2>Matching records</h2><p>Sort by any column and browse the rows behind these results.</p></div><span className="chart-mark bars"><Table2 size={17}/></span></div><div className="data-table-wrap">{tableLoading?<p role="status">Loading records…</p>:<table className="quality-table data-table"><thead><tr>{table?.columns.map(column=><th key={column} aria-sort={sort===column?direction==='asc'?'ascending':'descending':'none'}><button onClick={()=>{setDirection(sort===column&&direction==='asc'?'desc':'asc');setSort(column);setPageNo(1);}}>{column}{sort===column?(direction==='asc'?' ↑':' ↓'):''}</button></th>)}</tr></thead><tbody>{table?.rows.map((row,index)=><tr key={index}>{table.columns.map(column=><td key={column} title={summary.types.date.includes(column)&&row[column]!=null?readableDate(row[column]):String(row[column]??'')}>{row[column]==null||String(row[column]).trim()===''?<span className="missing-cell">Empty</span>:summary.types.date.includes(column)?readableDate(row[column]):String(row[column])}</td>)}</tr>)}</tbody></table>}</div><div className="pagination"><span>{number(table?.total)} matching records</span><div><button aria-label="Previous page" disabled={tableLoading||pageNo<=1} onClick={()=>setPageNo(value=>value-1)}><ChevronLeft size={16}/></button><b>Page {table?.page||pageNo} of {table?.totalPages||1}</b><button aria-label="Next page" disabled={tableLoading||pageNo>=(table?.totalPages||1)} onClick={()=>setPageNo(value=>value+1)}><ChevronRight size={16}/></button></div></div></section>
       <section className="report-note"><b>Method</b><div><p>All displayed measures are calculated from the selected worksheet and active filters. The PDF uses the displayed charts. Both exports use the active filters.</p>{summary.warnings.map((warning,index)=><p key={index}>{warning}</p>)}</div></section>
     </>}
+    </>}
   </div>;
 }
 
@@ -271,7 +289,7 @@ function FilterControls({controls,summary,update,summaryCount,totalCount}){
   function categoryFilter(column){
     const value=controls.filters[column]||'';
     const values=summary?.categories[column]||[];
-    return <label className="visual-field" key={column}>{column}<select aria-label={`Filter ${column}`} value={value} onChange={event=>update({filters:{...controls.filters,[column]:event.target.value},...(controls.categoryColumn===column?{categoryColumn:'',categoryValue:''}:{})})}>
+    return <label className="visual-field" key={column}>{column}<select title={value||"All values"} aria-label={`Filter ${column}`} value={value} onChange={event=>update({filters:{...controls.filters,[column]:event.target.value},...(controls.categoryColumn===column?{categoryColumn:'',categoryValue:''}:{})})}>
       <option value="">All values</option>{value&&!values.includes(value)&&<option>{value}</option>}{values.map(value=><option key={value}>{value}</option>)}
     </select></label>;
   }
@@ -279,21 +297,21 @@ function FilterControls({controls,summary,update,summaryCount,totalCount}){
   return <div className="visual-filters" aria-labelledby="active-filters-title">
     <div className="visual-filter-heading"><h3 id="active-filters-title">Active filters</h3><button className="insight-button" disabled={!chips.length} onClick={()=>update(filterPayload(emptyControls(controls.sheet)))}>Reset all filters</button></div>
     <div className="visual-fields primary-filters">
-      <label className="visual-field">Search records<span className="visual-search"><Search size={15}/><input aria-label="Search dataset" value={controls.search} onChange={event=>update({search:event.target.value})} placeholder="Search all columns"/></span></label>
+      <label className="visual-field">Search records<span className="visual-search"><Search size={15}/><input aria-label="Search dataset" value={controls.search} onChange={event=>update({search:event.target.value})} placeholder="All columns"/></span></label>
       {primary.map(categoryFilter)}
     </div>
     <details className="advanced-filters"><summary>Advanced filters</summary>
       <div className="visual-fields">
         {extra.map(categoryFilter)}
-        <label className="visual-field">Exact match column<select aria-label="More category filters" value={controls.categoryColumn} onChange={event=>update({categoryColumn:event.target.value,categoryValue:''})}><option value="">Off</option>{fieldOptions(summary?.columns)}</select></label>
+        <label className="visual-field">Exact match column<select title={controls.categoryColumn||"Off"} aria-label="More category filters" value={controls.categoryColumn} onChange={event=>update({categoryColumn:event.target.value,categoryValue:''})}><option value="">Off</option>{fieldOptions(summary?.columns)}</select></label>
         {controls.categoryColumn&&<label className="visual-field">Value for {controls.categoryColumn}<input value={controls.categoryValue} list="more-filter-values" onChange={event=>update({categoryValue:event.target.value})} placeholder="Enter exact value"/></label>}
         <datalist id="more-filter-values">{(summary?.categories[controls.categoryColumn]||[]).map(value=><option key={value} value={value}/>)}</datalist>
-        <label className="visual-field">Date range column<select value={controls.dateColumn} onChange={event=>update({dateColumn:event.target.value,dateFrom:'',dateTo:''})}><option value="">Off</option>{fieldOptions(summary?.types.date)}</select></label>
+        <label className="visual-field">Date range column<select title={controls.dateColumn||"Off"} value={controls.dateColumn} onChange={event=>update({dateColumn:event.target.value,dateFrom:'',dateTo:''})}><option value="">Off</option>{fieldOptions(summary?.types.date)}</select></label>
         {controls.dateColumn&&<>
           <label className="visual-field">{controls.dateColumn} from<input type="date" value={controls.dateFrom} onChange={event=>update({dateFrom:event.target.value})}/></label>
           <label className="visual-field">{controls.dateColumn} to<input type="date" value={controls.dateTo} onChange={event=>update({dateTo:event.target.value})}/></label>
         </>}
-        <label className="visual-field">Number range column<select value={controls.numberColumn} onChange={event=>update({numberColumn:event.target.value,minValue:'',maxValue:''})}><option value="">Off</option>{fieldOptions(summary?.types.numeric)}</select></label>
+        <label className="visual-field">Number range column<select title={controls.numberColumn||"Off"} value={controls.numberColumn} onChange={event=>update({numberColumn:event.target.value,minValue:'',maxValue:''})}><option value="">Off</option>{fieldOptions(summary?.types.numeric)}</select></label>
         {controls.numberColumn&&<>
           <label className="visual-field">{controls.numberColumn} minimum<input type="number" step="any" value={controls.minValue} onChange={event=>update({minValue:event.target.value})}/></label>
           <label className="visual-field">{controls.numberColumn} maximum<input type="number" step="any" value={controls.maxValue} onChange={event=>update({maxValue:event.target.value})}/></label>

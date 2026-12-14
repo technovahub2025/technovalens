@@ -62,7 +62,7 @@ export default function QuestionReport({workbook,sheet,schema}){
   }
   return <section className="question-report" aria-label="AI Visual Reports" aria-busy={busy}>
     <form className="insight-card qr-compose" onSubmit={event=>{event.preventDefault();request();}}>
-      <div className="insight-card-title"><div><h2><Sparkles size={20}/> AI Visual Reports</h2><p>{workbook.fileName} · {sheet}</p></div>
+      <div className="insight-card-title"><h2>Ask about your data</h2>
         <span>English · தமிழ் · Tanglish</span></div>
       <textarea ref={input} aria-label="Report question" rows={3} maxLength={800} disabled={busy} value={question}
         onChange={event=>{setQuestion(event.target.value);setIssue(null);}}
@@ -78,7 +78,7 @@ export default function QuestionReport({workbook,sheet,schema}){
     </form>
     {report&&<>
       <div className="insight-card qr-result">
-        <div className="insight-card-title"><div><h2>{plan.title}</h2><p>{report.question} · {report.source} interpretation</p></div>
+        <div className="insight-card-title"><div><h2>{plan.title}</h2><p>{report.question.trim()!==plan.title.trim()&&<>{report.question} · </>}{report.source} interpretation</p></div>
           <div className="qr-row">{['pdf','xlsx'].map(format=><button className="insight-button" disabled={busy} key={format} onClick={()=>request({format})}><Download size={15}/>{format==='pdf'?'AI report PDF':'AI report Excel'}</button>)}</div>
         </div>
         <div className="qr-row"><strong>Applied filters</strong>{!report.labels.length&&'None'}
@@ -109,7 +109,6 @@ export default function QuestionReport({workbook,sheet,schema}){
           <tbody>{report.rows.map((r,i)=><tr key={i}>{report.columns.map(c=><td key={c}>{String(r[c]??'')}</td>)}</tr>)}</tbody></table></div>
         {report.rowCount>25&&<div className="qr-row"><button disabled={busy||report.page===1} onClick={()=>request({page:report.page-1})}>Previous</button> Page {report.page} of {Math.ceil(report.rowCount/25)} <button disabled={busy||report.page*25>=report.rowCount} onClick={()=>request({page:report.page+1})}>Next</button></div>}
       </article>
-      <div className="qr-manual"><strong>Manual report</strong> · The controls below and the downloads at the top use their own filters.</div>
     </>}
   </section>;
 }

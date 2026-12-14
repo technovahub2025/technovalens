@@ -20,6 +20,9 @@ test('dashboard uses all worksheet counts once, excludes PDF rows and deduplicat
   const file={fileId:'one',kind:'spreadsheet',uploadedAt:now.toISOString(),worksheets:[{rowCount:3,columnCount:2},{rowCount:2,columnCount:3}],totalRowCount:5,rowCount:3};
   const summary=dashboardSummary([file,file,{fileId:'pdf',kind:'pdf',pageCount:10,uploadedAt:now.toISOString()}],[{key:'upload:one',kind:'upload',createdAt:now},{key:'question:a',kind:'question',createdAt:now},{key:'question:a',kind:'question',createdAt:now}],{now});
   assert.deepEqual([summary.uploadedFiles,summary.totalRecords,summary.dataColumns,summary.aiQuestions],[2,5,5,1]);
+  assert.deepEqual(summary.documentTypes,{excel:1,csv:0,pdf:1});
+  assert.equal(validateDashboard(dashboardSummary([file,{...file,fileId:'two',type:'CSV'}],[],{now})).documentTypes.csv,1);
+  assert.throws(()=>validateDashboard({...summary,uploadedFiles:99}));
   assert.equal(summary.activity.at(-1).value,3);assert.equal(summary.hasActivity,true);
   const empty=dashboardSummary([],[],{now});assert.deepEqual([empty.uploadedFiles,empty.totalRecords,empty.dataColumns,empty.aiQuestions],[0,0,0,0]);assert.equal(empty.hasActivity,false);
   assert.throws(()=>dashboardSummary([{...file,worksheets:undefined}],[],{now}));

@@ -44,6 +44,9 @@ export function validatePreview(data) {
 }
 
 export function fileDimensions(data) {
-  if (data.kind === 'pdf') return `${data.pageCount} pages`;
-  return `${data.totalRowCount ?? data.rowCount} rows · ${data.sheetCount ?? data.sheetNames.length} worksheets · ${data.columnCount} columns in first worksheet`;
+  const count=(n,label)=>`${n} ${label}${n===1?'':'s'}`;
+  if (data.kind === 'pdf') return count(data.pageCount,'page');
+  const sheets=data.sheetCount ?? data.sheetNames.length;
+  return [count(data.totalRowCount ?? data.rowCount,'row'),count(sheets,'worksheet'),
+    count(data.columnCount,'column')+(sheets>1?' in first worksheet':'')].join(' · ');
 }

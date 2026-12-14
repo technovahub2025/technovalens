@@ -18,8 +18,12 @@ export function dashboardSummary(files,events,{days=7,timeZone='UTC',now=new Dat
   const {bins,key}=activityRange(days,timeZone,now),byDate=new Map(bins.map(bin=>[bin.date,bin]));
   let totalRecords=0,dataColumns=0;
   const uniqueFiles=[...new Map(files.map(file=>[file.fileId,file])).values()];
+  const documentTypes={excel:0,csv:0,pdf:0};
   for(const file of uniqueFiles){
+    if(file.kind==='pdf')documentTypes.pdf++;
     if(file.kind!=='spreadsheet')continue;
+    if(String(file.type).toUpperCase()==='CSV'||/\.csv$/i.test(file.fileName))documentTypes.csv++;
+    else documentTypes.excel++;
     if(!Array.isArray(file.worksheets))throw new Error('Worksheet counts are unavailable.');
     for(const sheet of file.worksheets){
       if(!Number.isSafeInteger(sheet.rowCount)||sheet.rowCount<0||!Number.isSafeInteger(sheet.columnCount)||sheet.columnCount<0)throw new Error('Worksheet counts are invalid.');
@@ -37,7 +41,7 @@ export function dashboardSummary(files,events,{days=7,timeZone='UTC',now=new Dat
     if(event.kind==='upload')bin.uploads++;else if(event.kind==='question')bin.questions++;else continue;
     bin.value++;
   }
-  return {uploadedFiles:uniqueFiles.length,totalRecords,dataColumns,aiQuestions,columnDefinition:'Sum of columns across all worksheets in current spreadsheet files',recentFiles:uniqueFiles.sort((a,b)=>String(b.uploadedAt).localeCompare(String(a.uploadedAt))).slice(0,5),activity:bins,hasActivity:bins.some(bin=>bin.value>0),days:Number(days),timeZone,generatedAt:now.toISOString()};
+  return {documentTypes,uploadedFiles:uniqueFiles.length,totalRecords,dataColumns,aiQuestions,columnDefinition:'Sum of columns across all worksheets in current spreadsheet files',recentFiles:uniqueFiles.sort((a,b)=>String(b.uploadedAt).localeCompare(String(a.uploadedAt))).slice(0,5),activity:bins,hasActivity:bins.some(bin=>bin.value>0),days:Number(days),timeZone,generatedAt:now.toISOString()};
 }
 export class WorkspaceActivityStore{
   constructor(db){this.collection=db.collection('workspace_activity');}

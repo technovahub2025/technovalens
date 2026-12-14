@@ -46,7 +46,7 @@ export function defaultVisuals(schema,controls,recommendation) {
 }
 
 function SelectField({label,value,onChange,children,disabled}) {
-  return <label className="visual-field">{label}<select value={value} onChange={event=>onChange(event.target.value)} disabled={disabled}>{children}</select></label>;
+  return <label className="visual-field">{label}<select title={value||label} value={value} onChange={event=>onChange(event.target.value)} disabled={disabled}>{children}</select></label>;
 }
 
 export function VisualBuilder({schema,visuals,active,onActive,onChange,onAdd,onRemove}) {

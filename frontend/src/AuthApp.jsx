@@ -69,7 +69,7 @@ export default function AuthApp(){
     <section className="auth-form-side" aria-label={manage?'Account Security':mode==='signup'?'Sign Up':'Login'}><div className="auth-card">
       <BrandLogo className="auth-brand" />
       {manage?<>
-        <span className="auth-eyebrow">SETTINGS</span><h2>Account Security</h2><p>Change your username or password. Your current password is required. Saving changes logs out all sessions and keeps your documents with your account.</p>
+        <span className="auth-eyebrow">SETTINGS</span><h1>Account Security</h1><p>Change your username or password. Your current password is required. Saving changes logs out all sessions and keeps your documents with your account.</p>
         {error&&<div className="auth-error" role="alert">{error}</div>}
         <form onSubmit={updateAccount}>
           {accountField('username','Username','text','username',true)}{accountField('currentPassword','Current password','password','current-password',true)}
@@ -78,7 +78,7 @@ export default function AuthApp(){
           <button type="button" className="auth-link" onClick={()=>{setManage(false);setAccount(emptyAccount);setError('');}}>Back to workspace</button>
         </form>
       </>:<>
-        <h2>{mode==='signup'?'Create Account':'Welcome Back'}</h2>{mode==='login'&&<p className="auth-subtitle">Sign in to your account</p>}
+        <h1>{mode==='signup'?'Create Account':'Welcome Back'}</h1><p className="auth-subtitle">{mode==='login'?'Sign in to your private workspace.':'Create a private workspace for your documents and reports.'}</p>
         {notice&&<div className="auth-notice" role="status">{notice}</div>}{error&&<div className="auth-error" role="alert">{error}</div>}
         <form onSubmit={submit}>{field('username','Username','text','username')}{field('password','Password','password',mode==='login'?'current-password':'new-password')}{mode==='signup'&&field('confirmPassword','Confirm Password','password','new-password')}
           <button className="auth-primary" disabled={busy||!ready}>{busy?'Please wait…':mode==='signup'?'Create Account':'Login'}</button>

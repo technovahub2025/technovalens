@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
 import {PDFParse} from 'pdf-parse';
 
-export async function verifyQuestionReport({live,output,command,evaluate,click,pause,directory,waitFor}){
+export async function verifyQuestionReport({live,output,command,evaluate,click,pause,directory,waitFor,auditView}){
   const screenshot=async name=>{
     const result=await command('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});
     await fs.writeFile(path.join(output,name+'.png'),Buffer.from(result.data,'base64'));
@@ -61,6 +61,13 @@ export async function verifyQuestionReport({live,output,command,evaluate,click,p
   assert.equal(await evaluate("document.querySelectorAll('.question-report .visual-legend').length"),0);
   await evaluate("document.querySelector('.qr-result').scrollIntoView({block:'start'})");
   await pause(450);await screenshot('visual-report');
+  await evaluate("window.scrollTo(0,0)");
+  await auditView("reports-generated");
+  await click("Manual Analytics");
+  await waitFor("!!document.querySelector('.filter-summary')&&document.querySelector('.question-report').offsetWidth===0");
+  await click("AI Visual Reports");
+  await waitFor("document.querySelector('.qr-result').offsetWidth>0&&!document.querySelector('.filter-summary')");
+  await pause(600);
   await ask('Show only South');
   assert.equal(await evaluate("document.querySelector('.question-report .insight-kpi strong').textContent"),'50');
   await evaluate("document.querySelector('.qr-result').scrollIntoView({block:'start'})");

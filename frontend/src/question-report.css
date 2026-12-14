@@ -15,5 +15,3 @@
 .qr-data .quality-table-wrap{max-height:360px;overflow:auto}
 .question-report .visual-grid:empty{display:none}
 .question-report .visual-card:only-child{grid-column:1/-1}
-.qr-manual{padding-top:18px;border-top:1px solid #ded4ee;color:#75638e}
-.qr-manual strong{color:#54279a}
