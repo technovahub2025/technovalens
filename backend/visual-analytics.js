@@ -37,7 +37,7 @@ function dimension(value,type) {
   return {key:String(value),label:String(value).trim()};
 }
 
-function accumulate(bucket,raw,aggregation,hasMeasure) {
+export function accumulate(bucket,raw,aggregation,hasMeasure) {
   if(aggregation==='count'){
     if(!hasMeasure||!isBlank(raw))bucket.count++;
   }else if(aggregation==='distinct-count'){
@@ -52,7 +52,7 @@ function accumulate(bucket,raw,aggregation,hasMeasure) {
   }
 }
 
-function aggregated(bucket,aggregation) {
+export function aggregated(bucket,aggregation) {
   if(aggregation==='count')return bucket?.count||0;
   if(aggregation==='distinct-count')return bucket?.distinct.size||0;
   if(!bucket?.count)return null;
@@ -74,7 +74,7 @@ function resultWindow(window,series) {
   return {page:window.page,totalPages:window.totalPages,total:window.total,seriesPage:series.page,seriesPages:series.totalPages,series:series.items.map(item=>item.label)};
 }
 
-function calculateVisual(rows,types,config) {
+export function calculateVisual(rows,types,config) {
   const type=chartTypes.includes(config.type)?config.type:'bar';
   const groupColumn=config.groupColumn,measureColumn=config.measureColumn||'';
   const compareColumn=isCircular(type)||!types.has(config.compareColumn)||config.compareColumn===groupColumn?'':config.compareColumn;
@@ -118,12 +118,18 @@ function calculateVisual(rows,types,config) {
     if(!groups.has(item.key))groups.set(item.key,{...item,buckets:new Map()});
     const buckets=groups.get(item.key).buckets;
     if(!buckets.has(key))buckets.set(key,{count:0,sum:0,min:Infinity,max:-Infinity,distinct:aggregation==='distinct-count'?new Set():null});
-    accumulate(buckets.get(key),row[measureColumn],aggregation,Boolean(measureColumn));
+    if(config.reducer)config.reducer.add(buckets.get(key),row);
+    else accumulate(buckets.get(key),row[measureColumn],aggregation,Boolean(measureColumn));
   }
   const sorted=[...groups.values()];
   if(groupType==='date')sorted.sort((a,b)=>(a.date||'~').localeCompare(b.date||'~'));
   const series=seriesWindow(labels,compareColumn,config.seriesPage);
-  const toRow=({buckets,...item})=>({...item,values:series.items.map(({key})=>aggregated(buckets.get(key),aggregation))});
+  const toRow=({buckets,...item})=>({...item,values:series.items.map(({key})=>config.reducer?config.reducer.value(buckets.get(key)):aggregated(buckets.get(key),aggregation))});
+  if(config.rank){
+    const score=item=>toRow(item).values[0];
+    sorted.sort((a,b)=>score(a)==null?1:score(b)==null?-1:(score(a)-score(b))*(config.rank==='top'?-1:1));
+    sorted.splice(config.limit);
+  }
   if(isCircular(type)){
     const values=sorted.map(toRow).filter(row=>row.values[0]!==null).sort((a,b)=>b.values[0]-a.values[0]);
     if(values.some(row=>row.values[0]<0))return unavailable('Pie and donut charts require non-negative values.');

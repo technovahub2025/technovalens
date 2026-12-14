@@ -5,6 +5,7 @@ import { workspaceFailureMessage } from "./workspace.js";
 import { validateAnalysis, validatePreview } from "./api-contracts.js";
 import { Activity, CalendarDays, ChevronLeft, ChevronRight, Download, FileSpreadsheet, Filter, LoaderCircle, Search, Settings2, Sparkles, Table2 } from "lucide-react";
 import { defaultVisuals, normalizeVisual, VisualBuilder, VisualCard } from "./VisualAnalytics.jsx";
+import QuestionReport from './QuestionReport.jsx';
 
 const number=value=>value==null?"—":new Intl.NumberFormat("en",{maximumFractionDigits:2}).format(value);
 const read=(key,fallback)=>{try{return JSON.parse(localStorage.getItem(key))||fallback;}catch{return fallback;}};
@@ -215,6 +216,7 @@ function WorkbookView({page,workbook,workbooks,onSelect}){
       </div>
     </div>
     <div className="insight-fileline"><FileSpreadsheet size={16}/><b>{workbook.fileName}</b><CalendarDays size={15}/><span>{isReport&&summary?`Generated ${new Date(summary.generatedAt).toLocaleString()}`:`Uploaded ${new Date(workbook.uploadedAt).toLocaleDateString()}`}</span><span className="analysis-status" role="status">{pending?<><LoaderCircle size={14} className="insight-spinner"/> Updating results…</>:error?'Needs attention':'Analysis ready'}</span></div>
+    {isReport&&<QuestionReport key={JSON.stringify([workbook.fileId,controls.sheet])} workbook={workbook} sheet={controls.sheet} schema={activeSchema}/>}
     <section className="insight-card analysis-filters">
       <FilterControls controls={controls} summary={activeSchema} update={updateFilters} summaryCount={pending?null:summary?.rowCount} totalCount={activeSchema?.totalRowCount}/>
     </section>

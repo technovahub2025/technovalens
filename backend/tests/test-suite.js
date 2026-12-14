@@ -6,6 +6,7 @@ import "./api-optimization.test.js";
 import "./gemini-router.test.js";
 import "./analytics-reports.test.js";
 import './visual-analytics.test.js';
+import './question-report.test.js';
 import './pdf-report.test.js';
 import './pdf-questions.test.js';
 import './excel-report.test.js';

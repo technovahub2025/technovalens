@@ -137,6 +137,10 @@ if(!isMainThread){
       const loaded={...sheet,rows};
       let taskResult;
       if(mode==='preview')taskResult=previewDataset(loaded,options);
+      else if(mode==='question-report'){
+        const {runReport}=await import('./question-report.js');
+        taskResult=await runReport(loaded,options,document);
+      }
       else if(mode==='visuals')taskResult=calculateVisualView(loaded,options);
       else if(mode==='chat'){const {answerSheetQuestion}=await import('./exact-spreadsheet.js');taskResult=answerSheetQuestion(loaded,options.plan);}
       else {

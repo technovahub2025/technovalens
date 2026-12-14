@@ -1,4 +1,5 @@
 import PDFDocument from 'pdfkit';
+import {existsSync} from 'node:fs';
 import {describeVisualFilters,visualColors} from './visual-analytics.js';
 import {drawReportVisual,visualCaption,visualNumber} from './pdf-visuals.js';
 
@@ -16,7 +17,9 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
   const pdf=new PDFDocument({size:'A4',margin:40,bufferPages:true,info:{Title:`${doc.name} - dataset report`,Author:'TECHNOVALENS'}});
   const left=40,width=pdf.page.width-80,right=left+width,top=70,bottom=pdf.page.height-62;
   let y=top;
-  const style=(size=10,bold=false,color='#625c70')=>pdf.font(bold?'Helvetica-Bold':'Helvetica').fontSize(size).fillColor(color);
+  const font=process.env.REPORT_UNICODE_FONT||'C:/Windows/Fonts/Nirmala.ttf';
+  const unicode=stats.plan&&existsSync(font);
+  const style=(size=10,bold=false,color='#625c70')=>pdf.font(unicode?font:bold?'Helvetica-Bold':'Helvetica').fontSize(size).fillColor(color);
   const text=(value,x,at,w=width,options={})=>pdf.text(String(value),x,at,{width:w,...options});
   const newPage=()=>{pdf.addPage();y=top;};
   const room=height=>{if(y+height>bottom)newPage();};
@@ -62,7 +65,10 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
     }
   };
 
-  style(25,true,'#29243a');text('Dataset report',left,y);y+=38;
+  if(stats.plan){
+    heading(stats.plan.title);
+    paragraph('Question: '+stats.original+(stats.question!==stats.original?'\nRefinement: '+stats.question:''));
+  }else{style(25,true,'#29243a');text('Dataset report',left,y);y+=38;}
   const generated=new Intl.DateTimeFormat('en-GB',{dateStyle:'medium',timeStyle:'short',timeZone:'UTC'}).format(new Date(generatedAt));
   paragraph(`Workbook: ${doc.name}\nWorksheet: ${sheet.name}\nGenerated (UTC): ${generated}`,{size:9});
   heading('Executive summary',60);
@@ -73,7 +79,7 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
 
   if(stats.visuals){
     heading('Active filters',22);
-    const filters=describeVisualFilters(stats.filters||{});
+    const filters=stats.labels||describeVisualFilters(stats.filters||{});
     paragraph(filters.length?filters.join('  |  '):'None',{size:9});
     for(const visual of stats.visuals){
       const circular=['pie','donut'].includes(visual.type),scatter=visual.type==='scatter';
@@ -154,6 +160,10 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
     paragraph(insight.text);
     paragraph(insight.evidence.map(fact=>`${fact.label}: ${visualNumber(fact.value)}`).join('  |  '),{size:9});
   }
+  if(stats.plan){
+    heading('Matching records',35);
+    stats.filteredRows.forEach((row,i)=>paragraph((i+1)+'. '+stats.columns.map(c=>c+': '+(row[c]??'')).join('  |  '),{size:9}));
+  }else{
   heading('Method and data quality',40);stats.warnings.forEach(warning=>paragraph(warning,{size:9}));
   if(!stats.visuals&&Object.keys(stats.filters||{}).length)paragraph(`Filters: ${JSON.stringify(stats.filters)}`,{size:9});
   if(stats.columns.some(column=>/\bINR\b|₹|%|\bpercent(?:age)?\b/i.test(column)))paragraph('Units follow explicit column labels. INR denotes Indian rupees; percentages retain the stored percentage-point values without rescaling.',{size:9});
@@ -202,6 +212,7 @@ export function createPdfReport(doc,sheet,stats,generatedAt){
     }
   }
 
+  }
   const range=pdf.bufferedPageRange();
   for(let index=0;index<range.count;index++){
     pdf.switchToPage(range.start+index);

@@ -31,6 +31,8 @@ import {authenticationProxyHops,authenticationOrigins} from './auth-config.js';
 import {WorkspaceActivityStore,dashboardSummary} from './dashboard.js';
 import {isRequestId} from './conversation-message.js';
 import {calculateVisualView, populateVisualReport, visualRequest} from './visual-analytics.js';
+import {check,planReport} from './report-plan.js';
+import {runReport} from './question-report.js';
 
 // Resolve the backend .env from this file, regardless of the directory used to start Node.
 const envPath = fileURLToPath(new URL("./.env", import.meta.url));
@@ -815,6 +817,40 @@ app.get('/api/analytics/:id/preview', async (req, res,next) => {
   const request = getSheetRequest(req, res); if (!request) return;
   res.json(request.doc.storageVersion===2?await sheetTask(req,res,request,'preview'):previewDataset(request.sheet, req.query));
   }catch(error){next(error);}
+});
+app.post('/api/analytics/:id/question-report',async(req,res,next)=>{
+  const controller=new AbortController();
+  res.once('close',()=>controller.abort());
+  try{
+    const request=getSheetRequest(req,res);if(!request)return;
+    const {doc,sheet}=request;
+    const {question,plan,format,timeZone,windows,page,asOf,original}=req.body||{};
+    check(typeof question==='string'&&question.trim()&&question.length<=800);
+    check(!format||plan&&['pdf','xlsx'].includes(format));
+    const now=plan?new Date(asOf):new Date();
+    check(Number.isFinite(+now));
+    let result;
+    if(!plan){
+      const schema=doc.analytics?.find(s=>s.sheetName===sheet.name)||sheet.analytics||
+        (doc.storageVersion===2?await sheetTask(req,res,request,'analysis',undefined,{}):reportStats(sheet,{}));
+      const ask=GEMINI_API_KEY?(prompt,systemInstruction)=>askGemini(prompt,{
+        stage:'visual-report-plan',maxOutputTokens:3000,responseMimeType:'application/json',systemInstruction,abortSignal:controller.signal
+      }):null;
+      result=await planReport(schema,req.body,ask,now);
+      if(controller.signal.aborted)return;
+    }
+    const active=plan||result.plan;
+    const initial=(plan||active.followUp)&&typeof original==='string'?original.slice(0,800):question;
+    const options={question,original:initial,plan:active,format,timeZone,windows,page,asOf:now.toISOString()};
+    const output=doc.storageVersion===2?await sheetTask(req,res,request,'question-report',undefined,options)
+      :await runReport(sheet,options,{name:doc.name});
+    if(output.clarification)return res.status(422).json(output);
+    if(format)return res.attachment('visual-report.'+format).send(Buffer.from(output.bytes));
+    res.json({...output,original:initial,asOf:options.asOf,source:result?.source});
+  }catch(error){
+    if(error.clarification)return res.status(422).json({clarification:error.message,choices:error.choices});
+    next(error);
+  }
 });
 app.post('/api/analytics/:id/visuals', async (req,res,next)=>{
   try{
